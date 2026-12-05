@@ -3,7 +3,7 @@
 ## 1. Purpose
 
 TrafficDiff is a local, strictly passive Python CLI for access-boundary review.
-It takes HAR captures recorded by two accounts (Role A and Role B) against the
+It takes HAR captures or Burp Suite XML exports recorded by two accounts (Role A and Role B) against the
 same application, removes secrets and volatile noise, and reports where the
 **structure** of their JSON responses differs. The output is a compact,
 redacted, size-budgeted Markdown or JSON report.
@@ -18,7 +18,7 @@ It makes no network requests, replays nothing and calls no LLM or external API.
 
 ### Non-goals
 - Active testing of any kind: HTTP clients, replay, fuzzing, crawling or payloads.
-- Input formats other than HAR (for example Burp XML).
+- Input formats other than HAR and Burp Suite "Save items" XML.
 - A web dashboard or any hosted component.
 
 ## 2. Architecture
@@ -30,15 +30,16 @@ depend only on modules earlier in this list:
 | # | Module | Responsibility |
 |---|---|---|
 | 1 | `config` | YAML schema and validation; anchored host allowlist matcher |
-| 2 | `importer` | Pure HAR parser and scope filter; it never redacts |
+| 2 | `importer` | Pure HAR and Burp XML parsers, format detection and scope filter; it never redacts |
 | 3 | `storage` | SQLite schema, migrations, typed repository layer |
-| 4 | `inventory` | Path templating and endpoint grouping |
+| 4 | `inventory` | Path templating, GraphQL operation keys and endpoint grouping |
 | 5 | `redactor` | Phase A: security-critical redaction |
 | 6 | `normalizer` | Phase B: noise reduction and canonical form |
 | 7 | `differ` | Role A vs Role B structural diff and classification |
 | 8 | `matrix` | Authorization Boundary Matrix: per-endpoint status observations |
+| 8b | `signals` | Passive review signals: identifier overlap, mass-assignment surface |
 | 9 | `dedup` | Deterministic signatures, evidence and occurrence counting |
-| 10 | `exporter` | Budgeted Markdown and JSON reports (with a compact matrix section) |
+| 10 | `exporter` | Budgeted Markdown and JSON reports (with compact matrix and signals sections) |
 | 11 | `cli` | Command surface; the only module that wires the others together |
 
 Core logic has no CLI dependency, so other front ends (a read-only query tool,
@@ -47,10 +48,12 @@ HAR producers, a ranker) can reuse it unchanged.
 ## 3. Pipeline
 
 ```
-import:  HAR ─▶ importer (scope filter) ─▶ redactor (Phase A) ─▶ storage + inventory
+import:  HAR / Burp XML ─▶ importer (scope filter) ─▶ identifier hashes (in memory)
+         ─▶ redactor (Phase A) ─▶ GraphQL op + request key paths ─▶ storage + inventory
 diff:    storage ─▶ normalizer (Phase B) ─▶ differ ─▶ dedup ─▶ storage (anomalies)
 matrix:  storage ─▶ normalizer (Phase B) ─▶ matrix ─▶ stdout or file
-export:  storage ─▶ exporter (+ matrix) ─▶ report file
+signals: storage ─▶ normalizer (Phase B) ─▶ signals ─▶ stdout or file
+export:  storage ─▶ exporter (+ matrix, + signals) ─▶ report file
 ```
 
 Phase A runs **before** persistence, so the database holds only redacted captures.
@@ -76,11 +79,37 @@ scope:
   type and decoded body.
 - It handles a missing `content.text`, an empty body, and base64 or plain text.
   An entry with corrupted base64 is logged and skipped, and the import continues.
+- `request.postData.text` (or re-encoded `params`) is read as the request body.
+  It stays in memory: it is redacted like a response body, and only its key
+  paths and a GraphQL operation name, derived after redaction, are stored.
+
+### 3.2b Burp Suite XML import
+- `trafficdiff import FILE...` detects the format by extension (`.har`, `.xml`),
+  then by the first non-blank character; `--format har|burp-xml` forces it.
+  `import har FILE` remains as a legacy form.
+- Each `<item>`'s `<request>`/`<response>` (`base64="true"` or plain) is split
+  into request line or status line, headers and body. Chunked transfer coding
+  and `gzip`/`deflate` are decoded (capped at 50 MiB); other encodings drop the
+  body. The URL comes from `<url>` (or protocol/host/port/path).
+- Items then go through the same scope filter, Phase A redaction and storage as HAR.
+- XML safety: before stdlib `ElementTree` sees the document, the prolog is
+  checked. Any `<!ENTITY`, external DTD (`SYSTEM`/`PUBLIC`), parameter-entity
+  reference or declaration other than `ELEMENT`/`ATTLIST` rejects the file.
+  Burp's own `ELEMENT`/`ATTLIST` DTD is stripped, so no DTD is ever processed,
+  no entity is expanded and nothing external is resolved.
 
 ### 3.3 Endpoint inventory
 Endpoints are grouped by method, host, path template, sorted query keys and
 content type. Numeric, UUID and hex (16 or more characters) path segments
 collapse to `{id}`, so `/api/users/42` becomes `/api/users/{id}`.
+
+GraphQL: a POST whose path contains `/graphql`, or whose JSON body has a
+GraphQL-shaped `query` (`{...}` or `query|mutation|subscription|fragment`),
+gets its operation appended to the path template: `POST /graphql::GetBilling`.
+The name is `operationName`, else the first named top-level operation in
+`query` (strings and comments ignored), else `<anonymous>`. Because the
+operation is part of the template, inventory, diff, matrix, dedup signatures and
+export all compare operations separately.
 
 ## 4. Redaction and normalization
 
@@ -124,7 +153,7 @@ matching `side` or `assessment`.
   base64url token becomes `[REDACTED]` when it decodes to printable text that is
   a `user:pass` pair, contains a JWT, or holds JSON/text with secrets or PII.
   Binary data, hex IDs and UUIDs are left alone.
-- Request bodies are not captured by the importer, so they never reach SQLite.
+- Request bodies get the same body redaction in memory and are never stored.
 
 ### Phase B — normalizer (noise)
 
@@ -215,6 +244,29 @@ status of the first capture for each role, with one neutral observation:
 These are supporting observations. They are not stored as findings, do not
 affect classification, and never state that anything is exploitable.
 
+### Review signals
+
+`trafficdiff signals --a A --b B` (and a one-line count after `diff`) lists
+passive review signals. They are never stored as findings, never affect
+classification, and never state that anything is exploitable.
+
+- **Cross-role identifier overlap.** At import, before Phase A, identifier values
+  are extracted in memory from each response body: UUIDs, emails (lowercased),
+  literal `signals.identifier_markers`, and high-entropy tokens (16-128 chars of
+  `[A-Za-z0-9_-]`, letters and digits, >= 3 bits/char). Values under sensitive
+  keys and JWTs are skipped. Only `HMAC-SHA256(project key, kind:value)` (128
+  bits) and a value-free JSON path are stored (`identifier_sightings`); the key
+  is random per project (`project_keys`). The signal lists identifiers seen in
+  a Role A 2xx response that also appear in a Role B 2xx response body, with a
+  12-char hash prefix as `ref`. Shared identifiers (same tenant) also match.
+- **Mass assignment surface.** Resource family = host + path template with
+  trailing `{id}` segments dropped (GraphQL operations excluded). For each
+  family with a captured POST/PUT/PATCH, fields of 2xx GET responses whose key
+  name (case and separators ignored) is in `signals.mass_assignment_fields`
+  (default `role`, `roles`, `isAdmin`, `is_admin`, `permissions`, `plan`,
+  `tier`, `orgId`, `tenantId`, `ownerId`, `verified`, `balance`, `credits`) are
+  listed with `observed_in_write_body` (whether any captured write sends that key).
+
 ## 6. Deduplication and review state
 
 ```
@@ -232,12 +284,16 @@ signature_id = sha256(f"{method}:{endpoint_template}:{','.join(sorted(diff_paths
 ## 7. Data model (SQLite)
 
 The schema version is tracked with `PRAGMA user_version = 1`, and foreign keys are on.
+Additive extensions (new columns with defaults, new tables) are applied
+idempotently on every connect, so existing v1 databases keep working.
 
 | Table | Key columns |
 |---|---|
 | `projects` | `name UNIQUE`, `config_path`, `created_at` |
 | `endpoints` | `project_id`, `method`, `host`, `path_template`, `query_keys`, `content_type`, `hit_count`; unique on all six |
-| `captures` | `project_id`, `endpoint_id`, `role_label`, `source_file`, request and response fields (Phase A redacted) |
+| `captures` | `project_id`, `endpoint_id`, `role_label`, `source_file`, request and response fields (Phase A redacted), `graphql_operation`, `request_key_paths` (JSON list; never request body values) |
+| `identifier_sightings` | `capture_id`, `kind` (`marker`/`email`/`uuid`/`token`), `id_hash`, `json_path`; never raw values |
+| `project_keys` | `project_id`, random `hmac_key` for identifier hashing |
 | `anomalies` | `signature_id TEXT NOT NULL`, `classification` and `confidence` (CHECK-constrained), `anomaly_types`, `diff_paths`, `diff_summary`, `redacted_evidence`, `limitations`, `occurrence_count INTEGER NOT NULL DEFAULT 1`, `first_seen_at`, `last_seen_at`, `reviewed INTEGER NOT NULL DEFAULT 0`, `reviewed_at TEXT`; `UNIQUE(project_id, signature_id)` |
 
 The uniqueness constraint is composite rather than global, so two projects can
@@ -273,16 +329,24 @@ the rest; rows that do not fit are dropped lowest priority first
 (`role_b_only`, `role_a_only`, `status_diverged`, `same_status_review`,
 `access_diverged`) and counted in the section's `omitted`. `--no-matrix` turns it off.
 
+**Review signals section.** Also by default (`review_signals` in JSON), for the
+same role pair, capped at 15% of the total budget, so matrix plus signals never
+take more than 40%. Overlaps are kept first, then mass-assignment candidates not
+yet seen in a write body; the rest are counted in `omitted`. An empty signal
+set adds nothing. `--no-signals` turns it off.
+
 ## 9. CLI
 
 ```text
 trafficdiff init <project_name>
-trafficdiff import har <file.har> --project <name> --label <role_label>
+trafficdiff import <file.har|file.xml>... --project <name> --label <role_label> [--format auto|har|burp-xml]
+trafficdiff import har <file.har> --project <name> --label <role_label>      (legacy form)
 trafficdiff inventory --project <name>
 trafficdiff diff --project <name> --a <label_a> --b <label_b> [--endpoint <template>]
 trafficdiff matrix --project <name> --a <label_a> --b <label_b> [--format md|json] [-o <file>]
+trafficdiff signals --project <name> --a <label_a> --b <label_b> [--format md|json] [-o <file>]
 trafficdiff export --project <name> --format md|json --budget 8000 [--include-reviewed]
-                   [--matrix|--no-matrix] [--a <label_a> --b <label_b>] [-o <file>]
+                   [--matrix|--no-matrix] [--signals|--no-signals] [--a <label_a> --b <label_b>] [-o <file>]
 trafficdiff mark-reviewed <signature_id> --project <name>
 trafficdiff list --project <name> [--unreviewed]
 ```
@@ -294,7 +358,7 @@ resolved from the working directory.
 | Exit code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | Operational error: unknown or duplicate project, unreadable HAR, no captures for a label, unknown signature |
+| `1` | Operational error: unknown or duplicate project, unreadable or unsafe capture file, no captures for a label, unknown signature |
 | `2` | Usage error, or missing or invalid config |
 
 ## 10. Design trade-offs
@@ -312,6 +376,14 @@ resolved from the working directory.
 - **Over-redaction is preferred.** Sensitive keys match by normalized substring,
   so `client_secret` and `X-Auth-Token` are caught, along with an occasional
   harmless field.
+- **Burp's internal DTD is accepted, then stripped.** Real Burp exports carry an
+  `ELEMENT`/`ATTLIST` DTD, so rejecting every DTD would reject every export.
+  Anything that can expand or resolve (`ENTITY`, `SYSTEM`/`PUBLIC`, `%`) is refused.
+- **Identifier hashes are keyed, not anonymous.** The HMAC key sits in the same
+  database, so someone holding the file and a guessed value could confirm it; it
+  is never reversible and never stored raw.
+- **Overlap is plain set intersection.** Identifiers both roles legitimately see
+  (a shared tenant ID) match too; the signal points at places to look, nothing more.
 - **Budget overflow drops whole records.** Protected metadata is never cut. The
   number of dropped records is reported instead.
 
@@ -326,5 +398,11 @@ resolved from the working directory.
   `har_base64_valid.har`, `har_missing_content_text.har`,
   `har_corrupted_base64.har`, `scope_target_com.har`, `scope_evil_suffix.har`,
   `json_array_visibility.json`, `json_array_pagination.json`,
-  `json_schema_diff.json`, `redaction_leak_check.json` and
-  `budget_truncation.json`.
+  `json_schema_diff.json`, `redaction_leak_check.json`,
+  `budget_truncation.json`, `burp_valid.xml` (base64, gzip, chunked, plain,
+  out-of-scope and corrupted items), and the rejected `burp_xxe.xml`,
+  `burp_billion_laughs.xml`, `burp_external_dtd.xml` and
+  `burp_parameter_entity.xml`.
+- Signal tests check that no raw email, marker, token or UUID reaches the
+  sightings table or any signals output, and that request body values never
+  reach SQLite.
