@@ -15,6 +15,14 @@ v1.0 adds an analyst workflow built for minimal tokens and reproducible evidence
 lightweight endpoint tags, display-only verification templates and safe bulk
 triage with `mark-reviewed`.
 
+v1.1 adds `trafficdiff capture` (optional extra `trafficdiff[browser]`): you log in by
+hand, then deterministic Playwright code explores in-scope pages behind a
+network-level scope guard, records a clean HAR per role, imports it and deletes the
+temporary files.
+
+**Runbook:** the end-to-end workflow (setup, capture, analysis, controlled replay
+and manual verification, security invariants) is in [docs/WORKFLOW.md](docs/WORKFLOW.md).
+
 ## What it solves
 
 Reviewing raw HAR files by hand (or pasting them into an LLM) is slow, token-hungry
