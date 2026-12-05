@@ -23,6 +23,13 @@ Schema history (`PRAGMA user_version`):
   neutral response observation). Existing rows become `origin = 'capture'`, and
   every passive command keeps reading only those unless asked otherwise.
   `migrate_v3_to_v4` runs in one transaction and is idempotent.
+- v5: analyst workflow (v1.0). `anomalies.finding_id` (`df_<signature_id>`) and
+  `replay_results.finding_id` (`rp_...`, only for results that got a response)
+  hold stable evidence-based finding IDs (see `finding_ids.py`); new table
+  `finding_reviews` keeps redacted triage notes for every finding and the
+  review state of replay findings (`anomalies.reviewed` stays the review state
+  of diff findings). `migrate_v4_to_v5` backfills both ID columns in one
+  transaction, never rewrites existing evidence, and is idempotent.
 """
 
 from __future__ import annotations
@@ -36,6 +43,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from trafficdiff.finding_ids import diff_finding_id, replay_finding_id_of
 from trafficdiff.identity import (
     IdentityRecord,
     concrete_resource_hash,
@@ -45,7 +53,7 @@ from trafficdiff.identity import (
     template_path,
 )
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -239,7 +247,27 @@ _V4_TABLES = (
     FROM captures c
     """,
 )
+# v5: analyst workflow (stable finding IDs, triage notes)
+_V5_COLUMNS = (
+    ("anomalies", "finding_id", "TEXT"),
+    ("replay_results", "finding_id", "TEXT"),
+)
+_V5_OBJECTS = (
+    """
+    CREATE TABLE IF NOT EXISTS finding_reviews (
+      project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      finding_id  TEXT NOT NULL,
+      reviewed_at TEXT,
+      note        TEXT,
+      updated_at  TEXT NOT NULL,
+      PRIMARY KEY (project_id, finding_id)
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_anomalies_finding ON anomalies(project_id, finding_id)",
+    "CREATE INDEX IF NOT EXISTS idx_replay_results_finding ON replay_results(project_id, finding_id)",
+)
 REVIEW_PRIORITIES = ("R0", "R1", "R2", "R3")
+NOTE_MAX_LEN = 500
 
 Header = tuple[str, str]
 
@@ -393,6 +421,11 @@ class AnomalyRow:
     reviewed_at: str | None
     review_priority: str | None = None
 
+    @property
+    def finding_id(self) -> str:
+        """Stable evidence-based ID (v1.0): `df_<signature_id>`."""
+        return diff_finding_id(self.signature_id)
+
 
 def connect(db_path: str | Path) -> sqlite3.Connection:
     """Open (creating if needed) a TrafficDiff DB with FKs on and schema migrated."""
@@ -426,6 +459,8 @@ def migrate(conn: sqlite3.Connection) -> None:
         migrate_v2_to_v3(conn)
     if version < 4:
         migrate_v3_to_v4(conn)
+    if version < 5:
+        migrate_v4_to_v5(conn)
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -514,6 +549,27 @@ def _apply_v4(conn: sqlite3.Connection) -> None:
         if column not in _columns(conn, table):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
     for stmt in _V4_TABLES[1:]:
+        conn.execute(stmt)
+
+
+def migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
+    """Upgrade user_version 4 -> 5: finding IDs + finding_reviews. Idempotent and all-or-nothing."""
+    _in_transaction(conn, _apply_v5, 5, "v4 -> v5")
+
+
+def _apply_v5(conn: sqlite3.Connection) -> None:
+    for table, column, ddl in _V5_COLUMNS:
+        if column not in _columns(conn, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    conn.execute(f"UPDATE anomalies SET finding_id = '{diff_finding_id('')}' || signature_id WHERE finding_id IS NULL")
+    cur = conn.execute("SELECT * FROM replay_results WHERE finding_id IS NULL")
+    names = [d[0] for d in cur.description]
+    for values in cur.fetchall():  # works with or without a Row factory
+        row = dict(zip(names, tuple(values), strict=True))
+        fid = replay_finding_id_of(row)
+        if fid is not None:
+            conn.execute("UPDATE replay_results SET finding_id = ? WHERE id = ?", (fid, row["id"]))
+    for stmt in _V5_OBJECTS:
         conn.execute(stmt)
 
 
@@ -830,15 +886,21 @@ class Repository:
                     http_method, operation_identity, concrete_resource_hash, auth_context, source_role, outcome,
                     reason, status_code, status_class, baseline_status, baseline_comparison, structure_comparison,
                     response_observation, review_priority, response_bytes, truncated, redirect_hops, capture_id,
-                    baseline_capture_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    baseline_capture_id, finding_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (run_id, project_id, r.seq, r.source_fingerprint, r.endpoint_identity, r.http_method,
                  r.operation_identity, r.concrete_resource_hash, r.auth_context, r.source_role, r.outcome,
                  r.reason, r.status_code, status_class(r.status_code) if r.status_code is not None else None,
                  r.baseline_status, r.baseline_comparison, r.structure_comparison, r.response_observation,
                  r.review_priority, r.response_bytes, int(r.truncated), r.redirect_hops, r.capture_id,
-                 r.baseline_capture_id),
+                 r.baseline_capture_id, replay_finding_id_of({
+                     "http_method": r.http_method, "endpoint_identity": r.endpoint_identity,
+                     "operation_identity": r.operation_identity, "concrete_resource_hash": r.concrete_resource_hash,
+                     "source_role": r.source_role, "auth_context": r.auth_context, "status_code": r.status_code,
+                     "baseline_status": r.baseline_status, "baseline_comparison": r.baseline_comparison,
+                     "structure_comparison": r.structure_comparison,
+                     "response_observation": r.response_observation, "review_priority": r.review_priority})),
             )
         return int(cur.lastrowid or 0)
 
@@ -863,7 +925,65 @@ class Repository:
             sql += " AND run_id = ?"
             args.append(run_id)
         rows = self.conn.execute(sql + " ORDER BY run_id, seq", args).fetchall()
+        # v0.4 output shape: the v5 finding_id column is exposed through list_replay_findings only
+        return [{**{k: r[k] for k in r.keys() if k != "finding_id"}, "truncated": bool(r["truncated"])}
+                for r in rows]
+
+    def list_replay_findings(self, project_id: int) -> list[dict[str, Any]]:
+        """Replay results that are findings (got a response), latest run first, with `finding_id`."""
+        rows = self.conn.execute(
+            "SELECT * FROM replay_results WHERE project_id = ? AND finding_id IS NOT NULL "
+            "ORDER BY run_id DESC, seq", (project_id,)).fetchall()
         return [{**dict(r), "truncated": bool(r["truncated"])} for r in rows]
+
+    def get_capture(self, project_id: int, capture_id: int) -> CaptureRow | None:
+        row = self.conn.execute("SELECT * FROM captures WHERE project_id = ? AND id = ?",
+                                (project_id, capture_id)).fetchone()
+        return None if row is None else _capture(row)
+
+    def role_counts(self, project_id: int, origin: str = "capture") -> dict[str, int]:
+        rows = self.conn.execute(
+            "SELECT role_label, COUNT(*) AS n FROM captures WHERE project_id = ? AND origin = ? "
+            "GROUP BY role_label ORDER BY role_label", (project_id, origin)).fetchall()
+        return {r["role_label"]: int(r["n"]) for r in rows}
+
+    # --- finding reviews (v5) -----------------------------------------------
+    def list_finding_reviews(self, project_id: int) -> dict[str, tuple[str | None, str | None]]:
+        """finding_id -> (reviewed_at, note)."""
+        rows = self.conn.execute("SELECT finding_id, reviewed_at, note FROM finding_reviews WHERE project_id = ?",
+                                 (project_id,)).fetchall()
+        return {r["finding_id"]: (r["reviewed_at"], r["note"]) for r in rows}
+
+    def apply_reviews(self, project_id: int, changes: Iterable[tuple[str, bool, str | None]],
+                      now: str | None = None) -> None:
+        """Apply (finding_id, mark_reviewed, note) changes in ONE transaction (all or nothing).
+
+        `note` None keeps the stored note. Already reviewed findings keep their
+        first `reviewed_at`. Notes must already be redacted by the caller.
+        """
+        ts = now or utc_now()
+        with self.conn:
+            for fid, mark, note in changes:
+                if note is not None and len(note) > NOTE_MAX_LEN:
+                    raise StorageError("review note too long")
+                if fid.startswith("df_") and mark:
+                    self.conn.execute(
+                        "UPDATE anomalies SET reviewed = 1, reviewed_at = COALESCE(reviewed_at, ?) "
+                        "WHERE project_id = ? AND finding_id = ? AND reviewed = 0", (ts, project_id, fid))
+                if fid.startswith("df_") and note is None:
+                    continue  # diff review state lives in anomalies; nothing else to record
+                reviewed_at = ts if (mark and fid.startswith("rp_")) else None
+                self.conn.execute(
+                    """
+                    INSERT INTO finding_reviews (project_id, finding_id, reviewed_at, note, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(project_id, finding_id) DO UPDATE SET
+                      reviewed_at = COALESCE(finding_reviews.reviewed_at, excluded.reviewed_at),
+                      note = COALESCE(excluded.note, finding_reviews.note),
+                      updated_at = excluded.updated_at
+                    """,
+                    (project_id, fid, reviewed_at, note, ts),
+                )
 
     # --- anomalies --------------------------------------------------------
     def upsert_anomaly(self, project_id: int, a: AnomalyIn, now: str | None = None) -> AnomalyRow:
@@ -882,8 +1002,9 @@ class Repository:
                 INSERT INTO anomalies (project_id, signature_id, endpoint_id, method, endpoint_template,
                                        role_a, role_b, classification, confidence, anomaly_types,
                                        diff_paths, diff_summary, redacted_evidence, limitations,
-                                       occurrence_count, first_seen_at, last_seen_at, review_priority)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                                       occurrence_count, first_seen_at, last_seen_at, review_priority,
+                                       finding_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                 ON CONFLICT(project_id, signature_id) DO UPDATE SET
                   occurrence_count = occurrence_count + 1,
                   last_seen_at = excluded.last_seen_at,
@@ -895,6 +1016,7 @@ class Repository:
                     a.role_a, a.role_b, a.classification, a.confidence,
                     json.dumps(sorted(a.anomaly_types)), json.dumps(sorted(a.diff_paths)),
                     a.diff_summary, a.redacted_evidence, a.limitations, ts, ts, priority,
+                    diff_finding_id(a.signature_id),
                 ),
             ).fetchone()
         return _anomaly(row)

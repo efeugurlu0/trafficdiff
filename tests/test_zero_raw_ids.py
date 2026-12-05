@@ -156,7 +156,7 @@ def test_v2_database_is_scrubbed_on_open(tmp_path: Path) -> None:
     _v2_db(db)
     assert INV_1.encode() in db.read_bytes()
     conn = connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION == 5
     caps = Repository(conn).list_captures(1)
     assert [c.path for c in caps] == ["/api/invoices/{id}"] * 2
     assert caps[0].url == "https://api.target.com/api/invoices/{id}?order_id={id}"

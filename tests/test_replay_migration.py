@@ -48,7 +48,7 @@ def _cols(conn: sqlite3.Connection, table: str) -> set[str]:
 
 def test_fresh_database_is_v4(tmp_path: Path) -> None:
     conn = connect(tmp_path / "t.db")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
     assert TABLES <= _tables(conn) and {"origin", "replay_run_id"} <= _cols(conn, "captures")
     assert "origin" in {r[1] for r in conn.execute("PRAGMA table_info(exchange_identity)")}
     conn.close()
@@ -58,7 +58,7 @@ def test_upgrade_from_v3_preserves_data(tmp_path: Path) -> None:
     db = tmp_path / "t.db"
     _v3_db(db)
     conn = connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
     repo = Repository(conn)
     (cap,) = repo.list_captures(1)
     assert cap.origin == "capture" and cap.url == "https://h.com/u/{id}" and cap.replay_run_id is None
@@ -72,7 +72,7 @@ def test_upgrade_chain_from_v1(tmp_path: Path) -> None:
     raw.executescript(storage._SCHEMA_V1 + "PRAGMA user_version = 1;")
     raw.close()
     conn = connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4 and TABLES <= _tables(conn)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5 and TABLES <= _tables(conn)
     conn.close()
 
 
@@ -84,7 +84,7 @@ def test_repeated_migration_is_a_no_op(tmp_path: Path) -> None:
     storage.migrate_v3_to_v4(conn)  # explicit re-run on an already migrated database
     conn.execute("PRAGMA user_version = 3")
     storage.migrate(conn)  # replays v3 -> v4 over existing objects
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
     assert len(Repository(conn).list_captures(1)) == 1
     conn.close()
 
@@ -108,7 +108,7 @@ def test_interrupted_migration_rolls_back_and_recovers(tmp_path: Path, monkeypat
     raw.close()
     monkeypatch.setattr(storage, "_apply_v4", real)
     conn = connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4 and len(Repository(conn).list_captures(1)) == 1
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5 and len(Repository(conn).list_captures(1)) == 1
     conn.close()
 
 
