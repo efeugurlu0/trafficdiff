@@ -32,6 +32,7 @@ from trafficdiff.config import AppConfig, ConfigError, HostMatcher, load_config
 from trafficdiff.dedup import build_evidence, record_diffs
 from trafficdiff.differ import diff_roles
 from trafficdiff.exporter import ExportError, export_report, write_report
+from trafficdiff.graphql import decompose_all
 from trafficdiff.identity import concrete_resource_hash, graphql_variables
 from trafficdiff.importer import FORMATS, CapturedExchange, CaptureImportError, import_capture
 from trafficdiff.inventory import EndpointKey, endpoint_key, graphql_operation
@@ -173,7 +174,8 @@ def import_cmd(
             except CaptureImportError as exc:
                 _fail(str(exc))
             endpoints: set[int] = set()
-            for raw in result.exchanges:
+            records = decompose_all(result.exchanges)  # GraphQL batches -> one record per operation
+            for raw in records:
                 # identifier values are hashed in memory before redaction; raw values never persist
                 ids = hashed_sightings(id_key, extract_identifiers(
                     raw.response_body, markers, redactor.is_sensitive_key))
@@ -183,8 +185,9 @@ def import_cmd(
                 endpoints.add(eid)
                 cid = repo.add_capture(pid, _capture_in(ex, label, result.source_file), endpoint_id=eid)
                 repo.add_sightings(pid, cid, ids)
+            batch = f", {len(records)} records after GraphQL batch split" if len(records) != len(result.exchanges) else ""
             typer.echo(
-                f"imported {len(result.exchanges)} exchanges into {project!r} as {label!r} "
+                f"imported {len(result.exchanges)} exchanges{batch} into {project!r} as {label!r} "
                 f"({len(endpoints)} endpoints; skipped {result.skipped_out_of_scope} out of scope, "
                 f"{result.skipped_invalid} invalid)"
             )
