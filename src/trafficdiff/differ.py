@@ -7,6 +7,10 @@ Output: one `EndpointDiff` per endpoint that differs, classified strictly as
 Rules (SPEC 3.5):
 - Status codes, headers, scalar values and endpoint presence are only ever
   informational; they never make a record a `structural_anomaly` on their own.
+- Body shape differences between responses of different status classes
+  (e.g. a 200 payload vs a 403 error body) are a consequence of the status
+  difference, so such records stay `informational_observation` / low; the
+  status pair itself belongs to the Authorization Boundary Matrix (`matrix.py`).
 - Array length difference alone is ignored (anti-pagination noise).
 - Arrays are `structural_anomaly` only when (a) the key is an array in one role
   and absent in the other, (b) the merged element key/type schema differs, or
@@ -114,11 +118,20 @@ class EndpointDiff:
         return tuple(sorted({c.path for c in self.changes}))
 
     @property
+    def comparable(self) -> bool:
+        """Both roles answered with the same status class (2xx vs 2xx, 4xx vs 4xx, ...)."""
+        return (self.status_a is not None and self.status_b is not None
+                and self.status_a // 100 == self.status_b // 100)
+
+    @property
     def classification(self) -> Classification:
-        return "structural_anomaly" if any(c.structural for c in self.changes) else "informational_observation"
+        structural = self.comparable and any(c.structural for c in self.changes)
+        return "structural_anomaly" if structural else "informational_observation"
 
     @property
     def confidence(self) -> Confidence:
+        if not self.comparable:
+            return "low"
         kinds = {c.kind for c in self.changes}
         if kinds & ARRAY_RULE_KINDS:
             return "high"
@@ -335,7 +348,7 @@ def diff_exchanges(a: DiffableExchange, b: DiffableExchange) -> list[Change]:
     return sorted(changes)
 
 
-def _group(items: Iterable[DiffableExchange]) -> dict[EndpointKey, DiffableExchange]:
+def first_per_endpoint(items: Iterable[DiffableExchange]) -> dict[EndpointKey, DiffableExchange]:
     """First capture per endpoint (input order) is that role's representative."""
     out: dict[EndpointKey, DiffableExchange] = {}
     for ex in items:
@@ -349,7 +362,7 @@ def diff_roles(
     endpoint: str | None = None,
 ) -> list[EndpointDiff]:
     """Compare matching endpoints across roles; `endpoint` filters by path template."""
-    ga, gb = _group(role_a), _group(role_b)
+    ga, gb = first_per_endpoint(role_a), first_per_endpoint(role_b)
     results: list[EndpointDiff] = []
     for key in sorted(ga.keys() | gb.keys()):
         if endpoint is not None and endpoint not in (key.path_template, f"{key.host}{key.path_template}"):

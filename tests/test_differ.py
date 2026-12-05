@@ -183,3 +183,16 @@ def test_output_is_deterministic() -> None:
     b = Ex(response_body='{"m": 2, "a": {}, "z": [1]}')
     first, second = diff_roles([a], [b]), diff_roles([a], [b])
     assert first == second and first[0].diff_paths == ("$.a.q", "$.m", "$.z")
+
+
+def test_body_shape_across_status_classes_is_not_structural() -> None:
+    """200 data vs 403 error body: the shape change follows the status, so it stays informational."""
+    a = Ex(response_body='{"id": 1, "email": "[EMAIL]"}', status_code=200)
+    b = Ex(response_body='{"error": "forbidden"}', status_code=403)
+    [d] = diff_roles([a], [b])
+    assert KEY_PRESENCE in d.anomaly_types and STATUS_CODE in d.anomaly_types
+    assert d.classification == "informational_observation" and d.confidence == "low"
+    # same status class keeps structural classification
+    a2, b2 = Ex(response_body='{"id": 1, "email": "[EMAIL]"}'), Ex(response_body='{"id": 1}', status_code=201)
+    [d2] = diff_roles([a2], [b2])
+    assert d2.classification == "structural_anomaly"
