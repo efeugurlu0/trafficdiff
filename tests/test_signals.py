@@ -265,7 +265,7 @@ def test_existing_v1_database_gets_extensions(tmp_path: Path) -> None:
     (cap,) = Repository(conn).list_captures(1)
     assert cap.graphql_operation is None and cap.request_key_paths == ()
     assert cap.endpoint_identity == "/" and cap.concrete_resource_hash  # v1 -> v2 backfill
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION
     conn.close()
 
 

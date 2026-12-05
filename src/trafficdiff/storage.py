@@ -9,6 +9,13 @@ Schema history (`PRAGMA user_version`):
   view names every identity field. `migrate()` upgrades v1 -> v2 in one
   transaction (backfilling existing rows), so a failure leaves the database
   untouched at v1, and running it again is a no-op.
+- v3: zero raw IDs at rest. `url`, `path` and URL-bearing headers (Referer,
+  Location, Content-Location) hold `{id}` instead of concrete numeric / UUID /
+  hex IDs; concrete resources stay distinguishable through
+  `concrete_resource_hash`, computed before scrubbing. `migrate_v2_to_v3`
+  rewrites existing rows (hashes are backfilled first) in one transaction.
+  Every connection runs with `PRAGMA secure_delete = ON`, so rewritten or
+  deleted content is zeroed instead of lingering in free pages.
 """
 
 from __future__ import annotations
@@ -22,9 +29,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from trafficdiff.identity import IdentityRecord, concrete_resource_hash, status_class, template_path
+from trafficdiff.identity import (
+    IdentityRecord,
+    concrete_resource_hash,
+    scrub_headers,
+    scrub_url,
+    status_class,
+    template_path,
+)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -279,6 +293,7 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA secure_delete = ON;")  # overwritten / deleted content is zeroed on disk
     try:
         migrate(conn)
     except Exception:
@@ -298,6 +313,8 @@ def migrate(conn: sqlite3.Connection) -> None:
     _ensure_extensions(conn)
     if version < 2:
         migrate_v1_to_v2(conn)
+    if version < 3:
+        migrate_v2_to_v3(conn)
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -346,6 +363,50 @@ def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
     finally:
         conn.isolation_level = previous
         conn.execute("PRAGMA foreign_keys = ON;")
+
+
+def _in_transaction(conn: sqlite3.Connection, body: Any, target: int, label: str) -> None:
+    previous = conn.isolation_level
+    conn.isolation_level = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            body(conn)
+            conn.execute(f"PRAGMA user_version = {target}")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+    except sqlite3.Error as exc:
+        raise StorageError(f"schema migration {label} failed ({type(exc).__name__}); database left unchanged") from None
+    finally:
+        conn.isolation_level = previous
+        conn.execute("PRAGMA foreign_keys = ON;")
+
+
+def migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
+    """Upgrade user_version 2 -> 3: replace raw IDs in stored URLs, paths and URL headers by `{id}`.
+
+    Resource hashes are backfilled from the unscrubbed values first. Idempotent and all-or-nothing.
+    """
+    _in_transaction(conn, _scrub_v3, 3, "v2 -> v3")
+
+
+def _scrub_v3(conn: sqlite3.Connection) -> None:
+    _backfill_v2(conn)  # every row gets its resource hash from the raw path before it is scrubbed
+    rows = conn.execute("SELECT id, url, path, request_headers, response_headers FROM captures").fetchall()
+    for cid, url, path, req, resp in rows:
+        new = (scrub_url(url), template_path(path) if path.startswith("/") else path,
+               _scrub_header_json(req), _scrub_header_json(resp))
+        if new != (url, path, req, resp):
+            conn.execute("UPDATE captures SET url = ?, path = ?, request_headers = ?, response_headers = ? "
+                         "WHERE id = ?", (*new, cid))
+
+
+def _scrub_header_json(text: str) -> str:
+    headers = tuple((n, v) for n, v in json.loads(text or "[]"))
+    scrubbed = scrub_headers(headers)
+    return text if scrubbed == headers else json.dumps([list(h) for h in scrubbed])
 
 
 def _backfill_v2(conn: sqlite3.Connection) -> None:
@@ -523,10 +584,11 @@ class Repository:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    project_id, endpoint_id, cap.role_label, cap.source_file, cap.method, cap.url,
-                    cap.host, cap.path, _join(cap.query_keys), cap.status_code,
-                    json.dumps([list(h) for h in cap.request_headers]),
-                    json.dumps([list(h) for h in cap.response_headers]),
+                    project_id, endpoint_id, cap.role_label, cap.source_file, cap.method, scrub_url(cap.url),
+                    cap.host, template_path(cap.path) if cap.path.startswith("/") else cap.path,
+                    _join(cap.query_keys), cap.status_code,
+                    json.dumps([list(h) for h in scrub_headers(cap.request_headers)]),
+                    json.dumps([list(h) for h in scrub_headers(cap.response_headers)]),
                     cap.response_mime, cap.response_body, now or utc_now(),
                     cap.graphql_operation, json.dumps(list(cap.request_key_paths)),
                     cap.endpoint_identity or template_path(cap.path), resource,

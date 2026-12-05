@@ -26,7 +26,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
 
 ID_PLACEHOLDER = "{id}"
 RESOURCE_HASH_LEN = 32      # hex chars stored (128 bits)
@@ -108,3 +108,44 @@ class IdentityRecord:
     @property
     def status_class(self) -> str:
         return status_class(self.authorization_outcome)
+
+
+# --- zero raw IDs in storage (v0.3.1) -----------------------------------------------------------
+#
+# Concrete identifiers in URLs (`/api/invoices/987654321`, `?invoice_id=42`) are
+# replaced by `{id}` before a capture is written. Concrete resources stay
+# distinguishable through `concrete_resource_hash`, which is computed from the
+# unscrubbed path first. Headers that carry a URL (Referer, Location,
+# Content-Location) get the same treatment.
+
+URL_HEADERS = frozenset({"referer", "location", "content-location"})
+
+
+def _scrub_query(query: str) -> str:
+    if not query:
+        return query
+    out: list[str] = []
+    for piece in query.split("&"):
+        key, sep, value = piece.partition("=")
+        out.append(f"{key}={ID_PLACEHOLDER}" if sep and _is_id(unquote_plus(value)) else piece)
+    return "&".join(out)
+
+
+def scrub_url(url: str) -> str:
+    """URL with ID path segments and ID-valued query parameters replaced by `{id}`; fragment dropped."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return template_path(url) if url.startswith("/") else url
+    if not parts.scheme and not parts.netloc and not parts.path.startswith("/"):
+        return url  # not a URL or absolute path: leave untouched
+    path = template_path(parts.path) if parts.path else parts.path
+    return urlunsplit((parts.scheme, parts.netloc, path, _scrub_query(parts.query), ""))
+
+
+def scrub_headers(headers: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
+    return tuple((n, scrub_url(v) if n.lower() in URL_HEADERS else v) for n, v in headers)
+
+
+def has_raw_path_id(path: str) -> bool:
+    return any(_is_id(s) for s in path.split("/") if s)

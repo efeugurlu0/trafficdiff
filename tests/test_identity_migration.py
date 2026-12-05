@@ -111,9 +111,9 @@ def test_graphql_variables() -> None:
 
 # --- fresh databases --------------------------------------------------------------------------
 
-def test_fresh_database_is_v2_with_identity_view(tmp_path: Path) -> None:
+def test_fresh_database_is_current_with_identity_view(tmp_path: Path) -> None:
     conn = connect(tmp_path / "t.db")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
     cols = {r[1] for r in conn.execute("PRAGMA table_info(captures)")}
     assert {"endpoint_identity", "concrete_resource_hash", "status_class", "jwt_metadata"} <= cols
     views = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='view'")}
@@ -174,9 +174,11 @@ def test_v1_database_upgrades_without_data_loss(tmp_path: Path, phase2a: bool) -
     _v1_db(db, with_phase2a_columns=phase2a)
     conn = connect(db)
     repo = Repository(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     caps = repo.list_captures(1)
-    assert [c.path for c in caps] == ["/api/invoices/101", "/api/invoices/202", "/"]
+    # v3 scrub: concrete IDs leave url/path; the resource hashes (taken first) keep them apart
+    assert [c.path for c in caps] == ["/api/invoices/{id}", "/api/invoices/{id}", "/"]
+    assert [c.url for c in caps][0] == "https://api.target.com/api/invoices/{id}"
     assert [c.response_body for c in caps] == ['{"k": null}'] * 3  # null kept, not dropped
     assert [c.endpoint_identity for c in caps] == ["/api/invoices/{id}", "/api/invoices/{id}", "/"]
     assert len({c.concrete_resource_hash for c in caps}) == 3
@@ -229,7 +231,7 @@ def test_failed_migration_rolls_back_to_v1(tmp_path: Path, monkeypatch: pytest.M
     raw.close()
     monkeypatch.undo()
     conn = connect(db)  # a later run completes the upgrade
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     conn.close()
 
 
@@ -247,7 +249,7 @@ def test_unexpected_error_in_migration_also_rolls_back(tmp_path: Path, monkeypat
 def test_newer_schema_still_rejected(tmp_path: Path) -> None:
     db = tmp_path / "v3.db"
     raw = sqlite3.connect(db)
-    raw.execute("PRAGMA user_version = 3")
+    raw.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
     raw.close()
     with pytest.raises(StorageError, match="newer"):
         connect(db)
