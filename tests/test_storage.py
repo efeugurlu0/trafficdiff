@@ -61,7 +61,7 @@ def _anomaly(sig: str = "abcd1234abcd1234", **kw: object) -> AnomalyIn:
 
 def test_pragmas_and_tables(repo: Repository) -> None:
     c = repo.conn
-    assert c.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
+    assert c.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
     assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"projects", "captures", "endpoints", "anomalies"} <= tables

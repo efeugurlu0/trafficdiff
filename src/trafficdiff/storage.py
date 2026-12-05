@@ -16,6 +16,13 @@ Schema history (`PRAGMA user_version`):
   rewrites existing rows (hashes are backfilled first) in one transaction.
   Every connection runs with `PRAGMA secure_delete = ON`, so rewritten or
   deleted content is zeroed instead of lingering in free pages.
+- v4: controlled replay (v0.4). `captures` gain `origin` ('capture' | 'replay')
+  and `replay_run_id`; new tables `replay_runs` (mode, roles, non-secret limits,
+  counts, stop reason) and `replay_results` (one row per planned request:
+  keyed source fingerprint, identity fields, outcome, status, baseline linkage,
+  neutral response observation). Existing rows become `origin = 'capture'`, and
+  every passive command keeps reading only those unless asked otherwise.
+  `migrate_v3_to_v4` runs in one transaction and is idempotent.
 """
 
 from __future__ import annotations
@@ -38,7 +45,7 @@ from trafficdiff.identity import (
     template_path,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -160,6 +167,78 @@ _V2_OBJECTS = (
     FROM captures c
     """,
 )
+# v4: controlled replay
+_V4_COLUMNS = (
+    ("captures", "origin", "TEXT NOT NULL DEFAULT 'capture' CHECK (origin IN ('capture','replay'))"),
+    ("captures", "replay_run_id", "INTEGER REFERENCES replay_runs(id) ON DELETE SET NULL"),
+)
+_V4_TABLES = (
+    """
+    CREATE TABLE IF NOT EXISTS replay_runs (
+      id           INTEGER PRIMARY KEY,
+      project_id   INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      created_at   TEXT NOT NULL,
+      mode         TEXT NOT NULL CHECK (mode IN ('dry_run','active')),
+      source_role  TEXT NOT NULL,
+      target_role  TEXT NOT NULL,
+      settings     TEXT NOT NULL,
+      planned      INTEGER NOT NULL DEFAULT 0,
+      sent         INTEGER NOT NULL DEFAULT 0,
+      refused      INTEGER NOT NULL DEFAULT 0,
+      errors       INTEGER NOT NULL DEFAULT 0,
+      stop_reason  TEXT,
+      tool_version TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS replay_results (
+      id                     INTEGER PRIMARY KEY,
+      run_id                 INTEGER NOT NULL REFERENCES replay_runs(id) ON DELETE CASCADE,
+      project_id             INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      seq                    INTEGER NOT NULL,
+      source_fingerprint     TEXT NOT NULL,
+      endpoint_identity      TEXT NOT NULL,
+      http_method            TEXT NOT NULL,
+      operation_identity     TEXT,
+      concrete_resource_hash TEXT,
+      auth_context           TEXT NOT NULL,
+      source_role            TEXT NOT NULL,
+      outcome                TEXT NOT NULL,
+      reason                 TEXT,
+      status_code            INTEGER,
+      status_class           TEXT,
+      baseline_status        INTEGER,
+      baseline_comparison    TEXT NOT NULL DEFAULT '-',
+      structure_comparison   TEXT NOT NULL DEFAULT '-',
+      response_observation   TEXT,
+      review_priority        TEXT CHECK (review_priority IS NULL OR review_priority IN ('R0','R1','R2','R3')),
+      response_bytes         INTEGER NOT NULL DEFAULT 0,
+      truncated              INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0,1)),
+      redirect_hops          INTEGER NOT NULL DEFAULT 0,
+      capture_id             INTEGER REFERENCES captures(id) ON DELETE SET NULL,
+      baseline_capture_id    INTEGER REFERENCES captures(id) ON DELETE SET NULL,
+      UNIQUE(run_id, seq)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_captures_origin ON captures(project_id, origin)",
+    "CREATE INDEX IF NOT EXISTS idx_replay_results_run ON replay_results(run_id, seq)",
+    "DROP VIEW IF EXISTS exchange_identity",
+    """
+    CREATE VIEW exchange_identity AS
+    SELECT c.id                     AS capture_id,
+           c.project_id             AS project_id,
+           c.endpoint_identity      AS endpoint_identity,
+           c.method                 AS http_method,
+           c.graphql_operation      AS operation_identity,
+           c.concrete_resource_hash AS concrete_resource_hash,
+           c.role_label             AS auth_context,
+           c.response_body          AS response_structure,
+           c.status_code            AS authorization_outcome,
+           c.status_class           AS status_class,
+           c.origin                 AS origin
+    FROM captures c
+    """,
+)
 REVIEW_PRIORITIES = ("R0", "R1", "R2", "R3")
 
 Header = tuple[str, str]
@@ -202,6 +281,9 @@ class CaptureIn:
     concrete_resource_hash: str | None = field(default=None, kw_only=True)
     # structural JWT metadata only (alg, kid presence, claim key names); never token values
     jwt_metadata: tuple[dict[str, Any], ...] = field(default=(), kw_only=True)
+    # v4: where the exchange came from; replay rows are hidden from passive commands by default
+    origin: str = field(default="capture", kw_only=True)
+    replay_run_id: int | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +296,33 @@ class CaptureRow(CaptureIn):
     @property
     def status_class(self) -> str:
         return status_class(self.status_code)
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayResultIn:
+    """One replay outcome: identity fields and neutral observations only (no URL, header value or body)."""
+
+    seq: int
+    source_fingerprint: str
+    endpoint_identity: str
+    http_method: str
+    operation_identity: str | None
+    concrete_resource_hash: str | None
+    auth_context: str
+    source_role: str
+    outcome: str
+    reason: str | None = None
+    status_code: int | None = None
+    baseline_status: int | None = None
+    baseline_comparison: str = "-"
+    structure_comparison: str = "-"
+    response_observation: str | None = None
+    review_priority: str | None = None
+    response_bytes: int = 0
+    truncated: bool = False
+    redirect_hops: int = 0
+    capture_id: int | None = None
+    baseline_capture_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,6 +424,8 @@ def migrate(conn: sqlite3.Connection) -> None:
         migrate_v1_to_v2(conn)
     if version < 3:
         migrate_v2_to_v3(conn)
+    if version < 4:
+        migrate_v3_to_v4(conn)
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -392,6 +503,20 @@ def migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
     _in_transaction(conn, _scrub_v3, 3, "v2 -> v3")
 
 
+def migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
+    """Upgrade user_version 3 -> 4: replay tables and capture origin. Idempotent and all-or-nothing."""
+    _in_transaction(conn, _apply_v4, 4, "v3 -> v4")
+
+
+def _apply_v4(conn: sqlite3.Connection) -> None:
+    conn.execute(_V4_TABLES[0])  # replay_runs first: captures.replay_run_id references it
+    for table, column, ddl in _V4_COLUMNS:
+        if column not in _columns(conn, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    for stmt in _V4_TABLES[1:]:
+        conn.execute(stmt)
+
+
 def _scrub_v3(conn: sqlite3.Connection) -> None:
     _backfill_v2(conn)  # every row gets its resource hash from the raw path before it is scrubbed
     rows = conn.execute("SELECT id, url, path, request_headers, response_headers FROM captures").fetchall()
@@ -462,6 +587,8 @@ def _capture(row: sqlite3.Row) -> CaptureRow:
         endpoint_identity=row["endpoint_identity"],
         concrete_resource_hash=row["concrete_resource_hash"],
         jwt_metadata=tuple(json.loads(row["jwt_metadata"] or "[]")),
+        origin=row["origin"],
+        replay_run_id=row["replay_run_id"],
     )
 
 
@@ -580,8 +707,9 @@ class Repository:
                                       host, path, query_keys, status_code, request_headers,
                                       response_headers, response_mime, response_body, imported_at,
                                       graphql_operation, request_key_paths, endpoint_identity,
-                                      concrete_resource_hash, status_class, jwt_metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      concrete_resource_hash, status_class, jwt_metadata, origin,
+                                      replay_run_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project_id, endpoint_id, cap.role_label, cap.source_file, cap.method, scrub_url(cap.url),
@@ -593,6 +721,7 @@ class Repository:
                     cap.graphql_operation, json.dumps(list(cap.request_key_paths)),
                     cap.endpoint_identity or template_path(cap.path), resource,
                     status_class(cap.status_code), json.dumps(list(cap.jwt_metadata), sort_keys=True),
+                    cap.origin, cap.replay_run_id,
                 ),
             )
         return int(cur.lastrowid or 0)
@@ -601,27 +730,39 @@ class Repository:
         with self.conn:
             self.conn.execute("UPDATE captures SET endpoint_id = ? WHERE id = ?", (endpoint_id, capture_id))
 
-    def list_roles(self, project_id: int) -> list[str]:
-        """Every auth context (role label) with captures, sorted."""
+    def list_roles(self, project_id: int, include_replay: bool = False) -> list[str]:
+        """Every auth context (role label) with captures, sorted (replay rows only when asked)."""
+        origin = "" if include_replay else " AND origin = 'capture'"
         rows = self.conn.execute(
-            "SELECT DISTINCT role_label FROM captures WHERE project_id = ? ORDER BY role_label", (project_id,)
+            f"SELECT DISTINCT role_label FROM captures WHERE project_id = ?{origin} ORDER BY role_label",
+            (project_id,),
         ).fetchall()
         return [r[0] for r in rows]
 
     def list_identities(self, project_id: int) -> list[IdentityRecord]:
         rows = self.conn.execute(
-            "SELECT * FROM exchange_identity WHERE project_id = ? ORDER BY capture_id", (project_id,)
+            "SELECT * FROM exchange_identity WHERE project_id = ? AND origin = 'capture' ORDER BY capture_id",
+            (project_id,)
         ).fetchall()
         return [IdentityRecord(r["endpoint_identity"], r["http_method"], r["operation_identity"],
                                r["concrete_resource_hash"], r["auth_context"], r["response_structure"],
                                r["authorization_outcome"]) for r in rows]
 
-    def list_captures(self, project_id: int, role_label: str | None = None) -> list[CaptureRow]:
+    def list_captures(
+        self, project_id: int, role_label: str | None = None, include_replay: bool = False
+    ) -> list[CaptureRow]:
+        """Captured exchanges by id. With `include_replay`, replay rows come first (latest run first),
+        so "first capture per endpoint per role" picks the replayed response for that role."""
         sql, args = "SELECT * FROM captures WHERE project_id = ?", [project_id]
         if role_label is not None:
             sql += " AND role_label = ?"
             args.append(role_label)
-        rows = self.conn.execute(sql + " ORDER BY id", args).fetchall()
+        if include_replay:
+            order = " ORDER BY (origin = 'replay') DESC, replay_run_id DESC, id"
+        else:
+            sql += " AND origin = 'capture'"
+            order = " ORDER BY id"
+        rows = self.conn.execute(sql + order, args).fetchall()
         return [_capture(r) for r in rows]
 
     # --- identifier sightings (keyed hashes only) ---------------------------
@@ -655,11 +796,74 @@ class Repository:
             """
             SELECT s.capture_id, c.role_label, c.status_code, s.kind, s.id_hash, s.json_path
             FROM identifier_sightings s JOIN captures c ON c.id = s.capture_id
-            WHERE s.project_id = ? ORDER BY s.id
+            WHERE s.project_id = ? AND c.origin = 'capture' ORDER BY s.id
             """,
             (project_id,),
         ).fetchall()
         return [SightingRow(*tuple(r)) for r in rows]
+
+    # --- replay (v4) ------------------------------------------------------
+    def create_replay_run(self, project_id: int, mode: str, source_role: str, target_role: str,
+                          settings: dict[str, Any], tool_version: str, now: str | None = None) -> int:
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO replay_runs (project_id, created_at, mode, source_role, target_role, settings, "
+                "tool_version) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (project_id, now or utc_now(), mode, source_role, target_role,
+                 json.dumps(settings, sort_keys=True), tool_version),
+            )
+        return int(cur.lastrowid or 0)
+
+    def finish_replay_run(self, run_id: int, planned: int, sent: int, refused: int, errors: int,
+                          stop_reason: str | None) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE replay_runs SET planned = ?, sent = ?, refused = ?, errors = ?, stop_reason = ? WHERE id = ?",
+                (planned, sent, refused, errors, stop_reason, run_id),
+            )
+
+    def add_replay_result(self, run_id: int, project_id: int, r: ReplayResultIn) -> int:
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                INSERT INTO replay_results (run_id, project_id, seq, source_fingerprint, endpoint_identity,
+                    http_method, operation_identity, concrete_resource_hash, auth_context, source_role, outcome,
+                    reason, status_code, status_class, baseline_status, baseline_comparison, structure_comparison,
+                    response_observation, review_priority, response_bytes, truncated, redirect_hops, capture_id,
+                    baseline_capture_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, project_id, r.seq, r.source_fingerprint, r.endpoint_identity, r.http_method,
+                 r.operation_identity, r.concrete_resource_hash, r.auth_context, r.source_role, r.outcome,
+                 r.reason, r.status_code, status_class(r.status_code) if r.status_code is not None else None,
+                 r.baseline_status, r.baseline_comparison, r.structure_comparison, r.response_observation,
+                 r.review_priority, r.response_bytes, int(r.truncated), r.redirect_hops, r.capture_id,
+                 r.baseline_capture_id),
+            )
+        return int(cur.lastrowid or 0)
+
+    def find_baseline_capture(self, project_id: int, role: str, method: str, resource_hash: str | None) -> int | None:
+        """Earliest stored (non-replay) capture of the same concrete resource and method for a role."""
+        if resource_hash is None:
+            return None
+        row = self.conn.execute(
+            "SELECT id FROM captures WHERE project_id = ? AND role_label = ? AND method = ? AND "
+            "concrete_resource_hash = ? AND origin = 'capture' ORDER BY id LIMIT 1",
+            (project_id, role, method, resource_hash),
+        ).fetchone()
+        return None if row is None else int(row["id"])
+
+    def list_replay_runs(self, project_id: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM replay_runs WHERE project_id = ? ORDER BY id", (project_id,))
+        return [{**dict(r), "settings": json.loads(r["settings"])} for r in rows.fetchall()]
+
+    def list_replay_results(self, project_id: int, run_id: int | None = None) -> list[dict[str, Any]]:
+        sql, args = "SELECT * FROM replay_results WHERE project_id = ?", [project_id]
+        if run_id is not None:
+            sql += " AND run_id = ?"
+            args.append(run_id)
+        rows = self.conn.execute(sql + " ORDER BY run_id, seq", args).fetchall()
+        return [{**dict(r), "truncated": bool(r["truncated"])} for r in rows]
 
     # --- anomalies --------------------------------------------------------
     def upsert_anomaly(self, project_id: int, a: AnomalyIn, now: str | None = None) -> AnomalyRow:
