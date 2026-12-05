@@ -1,0 +1,37 @@
+scope:
+  allowed_hosts:
+    - "target.com"          # Exact host match ONLY
+    - "*.target.com"        # Subdomains ONLY (must NOT match apex target.com)
+  allow_port_variation: true
+  # Suffix attacks (target.com.evil.com, eviltarget.com) are rejected naturally by anchored regexes
+
+redaction:
+  sensitive_headers: [Authorization, Cookie, X-API-Key, Proxy-Authorization]
+  sensitive_json_keys: [password, secret, token, api_key, refresh_token, session, access_token]
+  redact_email: true
+  redact_phone: true
+  placeholder_order:
+    # Phase A (steps 1-4) — security-critical, runs before diff
+    phase_a_redactor:
+      - sensitive_headers
+      - set_cookie
+      - sensitive_json_keys_pii
+      - jwt
+    # Phase B (steps 5-9) — noise reduction, runs on redacted payloads
+    phase_b_normalizer:
+      - volatile_headers
+      - uuid
+      - iso_timestamp
+      - unix_timestamp
+      - hex_id
+
+normalization:
+  volatile_headers: [Date, ETag, Age, Expires, X-Request-Id, X-Correlation-Id, CF-Ray, Server-Timing]
+
+export:
+  budget: 8000              # total chars, overridable by --budget
+  per_item_budget: 1500
+
+storage:
+  db_path: .trafficdiff/trafficdiff.db
+  # schema versioned via PRAGMA user_version = 1
