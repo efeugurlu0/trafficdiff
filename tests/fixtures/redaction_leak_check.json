@@ -1,0 +1,62 @@
+{
+  "_comment": "Synthetic only. Phase A must hide JWT/cookie/email/phone/secret keys and leave hex ID for Phase B.",
+  "jwt": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtdXNlci0xIiwiaWF0IjoxNzAwMDAwMDAwfQ.c3ludGhldGljLXNpZ25hdHVyZQ",
+  "email": "alice.synthetic@example.test",
+  "phone": "+1 555-010-0199",
+  "hex_id": "a3f9c2e1b4d5f60718293a4b5c6d7e8f",
+  "session_cookie": "sid=s3cr3tSyntheticSessionValue",
+  "exchange": {
+    "method": "GET",
+    "url": "https://api.target.com/api/users/42?access_token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtdXNlci0xIiwiaWF0IjoxNzAwMDAwMDAwfQ.c3ludGhldGljLXNpZ25hdHVyZQ&email=alice.synthetic%40example.test&page=2",
+    "host": "api.target.com",
+    "path": "/api/users/42",
+    "query_keys": [
+      "access_token",
+      "email",
+      "page"
+    ],
+    "status_code": 200,
+    "request_headers": [
+      [
+        "Authorization",
+        "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtdXNlci0xIiwiaWF0IjoxNzAwMDAwMDAwfQ.c3ludGhldGljLXNpZ25hdHVyZQ"
+      ],
+      [
+        "Cookie",
+        "sid=s3cr3tSyntheticSessionValue"
+      ],
+      [
+        "X-API-Key",
+        "synthetic-api-key-123"
+      ],
+      [
+        "X-Forwarded-Token",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtdXNlci0xIiwiaWF0IjoxNzAwMDAwMDAwfQ.c3ludGhldGljLXNpZ25hdHVyZQ"
+      ],
+      [
+        "Accept",
+        "application/json"
+      ]
+    ],
+    "response_headers": [
+      [
+        "Content-Type",
+        "application/json"
+      ],
+      [
+        "Set-Cookie",
+        "sid=s3cr3tSyntheticSessionValue; Path=/; HttpOnly"
+      ],
+      [
+        "ETag",
+        "\"a3f9c2e1b4d5f60718293a4b5c6d7e8f\""
+      ],
+      [
+        "X-Debug-Jwt",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtdXNlci0xIiwiaWF0IjoxNzAwMDAwMDAwfQ.c3ludGhldGljLXNpZ25hdHVyZQ"
+      ]
+    ],
+    "response_mime": "application/json",
+    "response_body": "{\"id\": 42, \"name\": \"Alice Synthetic\", \"email\": \"alice.synthetic@example.test\", \"phone\": \"+1 555-010-0199\", \"object_id\": \"a3f9c2e1b4d5f60718293a4b5c6d7e8f\", \"created_at\": \"2024-01-15T10:20:30Z\", \"updated\": 1700000000, \"password\": \"hunter2-synthetic\", \"refresh_token\": \"rt-synthetic-0001\", \"session\": {\"id\": \"sess-synthetic\", \"expires\": 3600, \"flags\": [true, null]}, \"profile\": {\"bio\": \"contact alice.synthetic@example.test, token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtdXNlci0xIiwiaWF0IjoxNzAwMDAwMDAwfQ.c3ludGhldGljLXNpZ25hdHVyZQ\", \"host\": \"api.target.com\"}, \"items\": [{\"id\": 1, \"api_key\": \"k1\"}, {\"id\": 2, \"api_key\": \"k2\"}]}"
+  }
+}
