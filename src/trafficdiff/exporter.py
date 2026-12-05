@@ -37,13 +37,21 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from trafficdiff.matrix import BoundaryMatrix, keep_rows, render_matrix_md
+from trafficdiff.matrix import (
+    BoundaryMatrix,
+    RoleMatrix,
+    keep_role_rows,
+    keep_rows,
+    render_matrix_md,
+    render_role_matrix_md,
+)
 from trafficdiff.redactor import EMAIL, EMAIL_RE, JWT, JWT_RE
 from trafficdiff.signals import ReviewSignals, keep_signals, render_signals_md
 from trafficdiff.priority import PRIORITIES, PRIORITY_NOTE, rank
 from trafficdiff.storage import AnomalyRow, legacy_priority
 
 Format = Literal["md", "json"]
+AnyMatrix = BoundaryMatrix | RoleMatrix  # two-role (v0.2 layout) or N-role (v0.3)
 Record = dict[str, Any]
 
 CLASSIFICATIONS = ("structural_anomaly", "informational_observation")
@@ -187,7 +195,7 @@ def fit_report(records: list[Record], budget: int, per_item_budget: int, render:
 
 def render_json(
     project: str, records: list[Record], omitted: int, endpoint_count: int | None,
-    matrix: BoundaryMatrix | None = None, signals: ReviewSignals | None = None,
+    matrix: AnyMatrix | None = None, signals: ReviewSignals | None = None,
 ) -> str:
     doc: dict[str, Any] = {"project": project, "count": len(records), "omitted": omitted}
     if records or matrix is not None or signals is not None:
@@ -209,7 +217,7 @@ def _fence(text: str) -> str:
 
 def render_md(
     project: str, records: list[Record], omitted: int, endpoint_count: int | None,
-    matrix: BoundaryMatrix | None = None, signals: ReviewSignals | None = None,
+    matrix: AnyMatrix | None = None, signals: ReviewSignals | None = None,
 ) -> str:
     lines = [f"# TrafficDiff report: {project}", ""]
     meta = f"{len(records)} findings"
@@ -239,7 +247,9 @@ def render_md(
             fence,
             "",
         ]
-    if matrix is not None:
+    if isinstance(matrix, RoleMatrix):
+        lines.append(render_role_matrix_md(matrix, heading="##"))
+    elif matrix is not None:
         lines.append(render_matrix_md(matrix, heading="##"))
     if signals is not None:
         lines.append(_guard(render_signals_md(signals, heading="##")))
@@ -254,7 +264,7 @@ def export_report(
     per_item_budget: int = DEFAULT_PER_ITEM_BUDGET,
     include_reviewed: bool = False,
     endpoint_count: int | None = None,
-    matrix: BoundaryMatrix | None = None,
+    matrix: AnyMatrix | None = None,
     signals: ReviewSignals | None = None,
 ) -> str:
     if budget <= 0 or per_item_budget <= 0:
@@ -284,20 +294,26 @@ def export_report(
     return fit_report(build_records(rows, include_reviewed), budget, min(per_item_budget, budget), render)
 
 
-def fit_matrix(
-    matrix: BoundaryMatrix, cap: int, size: Callable[[BoundaryMatrix], int]
-) -> BoundaryMatrix | None:
-    """Largest row prefix (by observation priority) whose section fits `cap` chars; None if none fits."""
-    lo, hi = 0, len(matrix.rows)
-    if size(keep_rows(matrix, 0)) > cap:
+def _keep(matrix: AnyMatrix, n: int) -> AnyMatrix:
+    return keep_role_rows(matrix, n) if isinstance(matrix, RoleMatrix) else keep_rows(matrix, n)
+
+
+def _matrix_len(matrix: AnyMatrix) -> int:
+    return len(matrix.rows) + (len(matrix.resources) if isinstance(matrix, RoleMatrix) else 0)
+
+
+def fit_matrix(matrix: AnyMatrix, cap: int, size: Callable[[Any], int]) -> AnyMatrix | None:
+    """Largest row prefix (by priority) whose section fits `cap` chars; None if none fits."""
+    lo, hi = 0, _matrix_len(matrix)
+    if size(_keep(matrix, 0)) > cap:
         return None
     while lo < hi:  # section size grows with rows kept: binary search the largest fit
         mid = (lo + hi + 1) // 2
-        if size(keep_rows(matrix, mid)) <= cap:
+        if size(_keep(matrix, mid)) <= cap:
             lo = mid
         else:
             hi = mid - 1
-    return keep_rows(matrix, lo)
+    return _keep(matrix, lo)
 
 
 def fit_signals(

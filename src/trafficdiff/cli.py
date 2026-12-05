@@ -36,7 +36,18 @@ from trafficdiff.graphql import decompose_all
 from trafficdiff.identity import concrete_resource_hash, graphql_variables
 from trafficdiff.importer import FORMATS, CapturedExchange, CaptureImportError, import_capture
 from trafficdiff.inventory import EndpointKey, endpoint_key, graphql_operation
-from trafficdiff.matrix import BoundaryMatrix, build_matrix, render_matrix_json, render_matrix_md, summarize
+from trafficdiff.matrix import (
+    BoundaryMatrix,
+    RoleMatrix,
+    build_matrix,
+    build_role_matrix,
+    render_matrix_json,
+    render_matrix_md,
+    render_role_matrix_json,
+    render_role_matrix_md,
+    summarize,
+    summarize_role_matrix,
+)
 from trafficdiff.jwtmeta import extract_jwt_metadata
 from trafficdiff.noise import NoiseFilter
 from trafficdiff.observations import CREDENTIAL_HEADERS, passive_observations
@@ -324,26 +335,77 @@ def _first_by_key(items: tuple[CapturedExchange, ...]) -> dict[EndpointKey, Capt
 
 # --- matrix ----------------------------------------------------------------------------------
 
+RolesOpt = Annotated[str | None, typer.Option(
+    "--roles", help="Comma-separated auth contexts for the N-role matrix (e.g. admin,member,guest,unauth); "
+                    "`all` = every role label in the project.")]
+
+
+def _parse_roles(value: str) -> list[str] | None:
+    """`all` -> None (auto-discover); else unique, ordered labels."""
+    if value.strip().lower() == "all":
+        return None
+    roles = list(dict.fromkeys(r.strip() for r in value.split(",") if r.strip()))
+    if len(roles) < 2:
+        _fail("--roles needs at least two distinct labels (or `all`)", EXIT_USAGE)
+    return roles
+
+
+def _role_matrix(cfg: AppConfig, repo: Repository, pid: int, project: str,
+                 roles: list[str] | None, strict: bool = True) -> RoleMatrix | None:
+    """N-role matrix over the given (or all) auth contexts."""
+    known = repo.list_roles(pid)
+    if roles is None:
+        roles = known
+    elif strict:
+        for label in roles:
+            if label not in known:
+                _fail(f"no captures for label {label!r} in project {project!r}")
+    sides = {r: _load_role(cfg, repo, pid, r) for r in roles}
+    if len(roles) < 2 or not any(sides.values()):
+        if strict:
+            _fail(f"project {project!r} needs captures for at least two auth contexts")
+        return None
+    return build_role_matrix(sides, roles, cfg.review.unauthenticated_roles, NoiseFilter(cfg.noise).ignores_json_path)
+
+
 @app.command()
 def matrix(
     ctx: typer.Context,
     project: ProjectOpt,
-    a: Annotated[str, typer.Option("--a", help="Role A label.")],
-    b: Annotated[str, typer.Option("--b", help="Role B label.")],
+    a: Annotated[str | None, typer.Option("--a", help="Role A label (two-role v0.2 layout).")] = None,
+    b: Annotated[str | None, typer.Option("--b", help="Role B label (two-role v0.2 layout).")] = None,
+    roles: RolesOpt = None,
     fmt: Annotated[str, typer.Option("--format", "-f", help="md or json.")] = "md",
     output: Annotated[Path | None, typer.Option("--output", "-o", help="Write to file instead of stdout.")] = None,
 ) -> None:
-    """Authorization Boundary Matrix: Role A vs Role B status per endpoint (observations only)."""
+    """Authorization Boundary Matrix (observations only).
+
+    --a/--b: Role A vs Role B (v0.2 layout). --roles, or no role flags: every listed
+    (or discovered) auth context side by side, with Review Priority and concrete-resource counts.
+    """
     cfg = _config(ctx)
-    if a == b:
-        _fail("--a and --b must be different labels", EXIT_USAGE)
+    if (a is None) != (b is None) or (a is not None and a == b):
+        _fail("--a and --b must be given together and differ", EXIT_USAGE)
+    if a is not None and roles is not None:
+        _fail("use either --a/--b or --roles, not both", EXIT_USAGE)
     if fmt not in ("md", "json"):
         _fail("--format must be 'md' or 'json'", EXIT_USAGE)
+    role_list = _parse_roles(roles) if roles is not None else None
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
-        side_a, side_b = _sides(cfg, repo, pid, project, a, b)
-    m = build_matrix(side_a, side_b, a, b)
-    text = render_matrix_json(m) if fmt == "json" else render_matrix_md(m)
+        if a is not None and b is not None:
+            side_a, side_b = _sides(cfg, repo, pid, project, a, b)
+            m2: BoundaryMatrix | None = build_matrix(side_a, side_b, a, b)
+            mn: RoleMatrix | None = None
+        else:
+            m2, mn = None, _role_matrix(cfg, repo, pid, project, role_list)
+    if m2 is not None:
+        text = render_matrix_json(m2) if fmt == "json" else render_matrix_md(m2)
+        summary = f"{len(m2.rows)} endpoints: {summarize(m2.rows) or 'none'}"
+    else:
+        assert mn is not None
+        text = render_role_matrix_json(mn) if fmt == "json" else render_role_matrix_md(mn)
+        summary = f"{len(mn.rows)} endpoints, {len(mn.roles)} auth contexts: {summarize_role_matrix(mn) or 'none'}"
     if output is None:
         typer.echo(text, nl=False)
         return
@@ -351,7 +413,9 @@ def matrix(
         path = write_report(text, output)
     except OSError as exc:
         _fail(f"cannot write {output}: {exc}")
-    typer.echo(f"wrote {path} ({len(m.rows)} endpoints: {summarize(m.rows) or 'none'})")
+    typer.echo(f"wrote {path} ({summary})")
+    if mn is not None:
+        typer.echo(PRIORITY_NOTE)
 
 
 def _export_pair(rows: list[AnomalyRow], a: str | None, b: str | None) -> tuple[str, str] | None:
@@ -450,8 +514,9 @@ def export(
     ] = True,
     a: Annotated[str | None, typer.Option("--a", help="Role A label for the matrix and signals.")] = None,
     b: Annotated[str | None, typer.Option("--b", help="Role B label for the matrix and signals.")] = None,
+    roles: RolesOpt = None,
 ) -> None:
-    """Write a budgeted, redacted md/json report to disk."""
+    """Write a budgeted, redacted md/json report to disk (sorted by Review Priority, R0 first)."""
     cfg = _config(ctx)
     if fmt not in ("md", "json"):
         _fail("--format must be 'md' or 'json'", EXIT_USAGE)
@@ -462,7 +527,11 @@ def export(
         pid = repo.require_project(project)
         rows = repo.list_anomalies(pid, include_reviewed=True)
         n_endpoints = len(repo.list_endpoints(pid))
-        bm = _export_matrix(cfg, repo, pid, rows, a, b) if with_matrix else None
+        bm: BoundaryMatrix | RoleMatrix | None = None
+        if with_matrix and roles is not None:
+            bm = _role_matrix(cfg, repo, pid, project, _parse_roles(roles), strict=False)
+        elif with_matrix:
+            bm = _export_matrix(cfg, repo, pid, rows, a, b)
         pair = _export_pair(rows, a, b) if with_signals else None
         sig = _signals(cfg, repo, pid, *pair) if pair is not None else None
     try:
