@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from pathlib import Path
 from typing import Self
@@ -194,6 +195,165 @@ class ReviewConfig(_Strict):
         return value
 
 
+_ENV_REF_RE = re.compile(r"^env:[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$")
+_PARAM_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-\[\]]{1,128}$")
+# Headers the replay engine always controls itself; never configurable.
+RESERVED_REPLAY_HEADERS = frozenset({
+    "host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection",
+    "upgrade", "te", "trailer", "expect", "accept-encoding",
+})
+# Header names that may carry credentials; never forwarded from a capture.
+CREDENTIAL_HEADER_NAMES = frozenset({
+    "authorization", "proxy-authorization", "cookie", "x-api-key", "x-auth-token", "x-csrf-token",
+    "x-xsrf-token", "x-access-token", "x-session-token", "x-amz-security-token",
+})
+
+
+def _env_refs(value: dict[str, str], what: str) -> dict[str, str]:
+    for name, ref in value.items():
+        if not isinstance(ref, str) or not _ENV_REF_RE.match(ref):
+            raise ValueError(
+                f"{what} {name!r}: credential values must be environment references like "
+                f"'env:TD_ROLE_B_AUTH' (literal secrets are not accepted in config)")
+    return value
+
+
+class ReplayCredentials(_Strict):
+    """Operator-supplied credentials for one target role: `env:VAR` references only."""
+
+    headers: dict[str, str] = {}
+    query: dict[str, str] = {}
+    body: dict[str, str] = {}
+
+    @field_validator("headers")
+    @classmethod
+    def _headers(cls, value: dict[str, str]) -> dict[str, str]:
+        for name in value:
+            if not _HEADER_NAME_RE.match(name) or name.lower() in RESERVED_REPLAY_HEADERS:
+                raise ValueError(f"invalid credential header name {name!r}")
+        return _env_refs(value, "header")
+
+    @field_validator("query", "body")
+    @classmethod
+    def _params(cls, value: dict[str, str]) -> dict[str, str]:
+        for name in value:
+            if not _PARAM_NAME_RE.match(name):
+                raise ValueError(f"invalid credential parameter name {name!r}")
+        return _env_refs(value, "parameter")
+
+    def env_vars(self) -> list[str]:
+        return sorted({ref[4:] for part in (self.headers, self.query, self.body) for ref in part.values()})
+
+
+def normalize_replay_host(raw: str) -> str | None:
+    """Config-side host normalization for `replay.allowed_hosts` (IDNA, case, trailing dot)."""
+    value = raw.strip()
+    wildcard = value.startswith("*.")
+    base = value[2:] if wildcard else value
+    if base.endswith("."):
+        base = base[:-1]
+    try:
+        ipaddress.ip_address(base)
+        return None if wildcard else str(ipaddress.ip_address(base))
+    except ValueError:
+        pass
+    try:
+        ascii_host = base.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    labels = ascii_host.split(".")
+    if len(labels) < 2 or not all(_LABEL_RE.match(label) and len(label) <= 63 for label in labels):
+        return None
+    if labels[-1].isdigit():
+        return None
+    return f"*.{ascii_host}" if wildcard else ascii_host
+
+
+class ReplayConfig(_Strict):
+    """Controlled replay (v0.4). Empty by default: nothing can be sent until hosts are listed."""
+
+    # Exact hosts (or explicit `*.base` for subdomains only; never the apex). Must also be in `scope`.
+    allowed_hosts: list[str] = []
+    # Designated private / lab networks (CIDR) that may be contacted. Empty = all non-public blocked.
+    allow_private_networks: list[str] = []
+    allow_http: bool = False
+    allowed_ports: list[int] = [80, 443]
+    # Extra request header names copied from the capture (credential-like names are rejected).
+    forward_headers: list[str] = []
+    # Fixed, non-secret headers added to every replayed request (e.g. a program's research header).
+    extra_headers: dict[str, str] = {}
+    # Extra parameter / JSON key names treated as secrets on top of the redaction rules.
+    secret_params: list[str] = []
+    user_agent: str = "trafficdiff-replay/0.4"
+    # Per target role: `env:VAR` references only.
+    credentials: dict[str, ReplayCredentials] = {}
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _hosts(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in value:
+            host = normalize_replay_host(raw)
+            if host is None:
+                raise ValueError(f"invalid replay.allowed_hosts entry {raw!r}: use 'host.tld', '*.host.tld' or an IP")
+            out.append(host)
+        return list(dict.fromkeys(out))
+
+    @field_validator("allow_private_networks")
+    @classmethod
+    def _networks(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in value:
+            try:
+                net = ipaddress.ip_network(raw.strip(), strict=False)
+            except ValueError:
+                raise ValueError(f"invalid allow_private_networks entry {raw!r}: use CIDR like 10.20.0.0/24") from None
+            if net.prefixlen < (8 if net.version == 4 else 32):
+                raise ValueError(f"allow_private_networks entry {raw!r} is too broad (min /8 IPv4, /32 IPv6)")
+            out.append(str(net))
+        return out
+
+    @field_validator("allowed_ports")
+    @classmethod
+    def _ports(cls, value: list[int]) -> list[int]:
+        if not value or not all(0 < p < 65536 for p in value):
+            raise ValueError("allowed_ports must list ports between 1 and 65535")
+        return value
+
+    @field_validator("forward_headers")
+    @classmethod
+    def _forward(cls, value: list[str]) -> list[str]:
+        for name in value:
+            low = name.lower()
+            if (not _HEADER_NAME_RE.match(name) or low in RESERVED_REPLAY_HEADERS or low in CREDENTIAL_HEADER_NAMES
+                    or any(t in re.sub(r"[^a-z0-9]", "", low) for t in _SECRETISH)):
+                raise ValueError(f"forward_headers entry {name!r} is reserved or credential-like")
+        return value
+
+    @field_validator("extra_headers")
+    @classmethod
+    def _extra(cls, value: dict[str, str]) -> dict[str, str]:
+        for name, v in value.items():
+            low = name.lower()
+            if (not _HEADER_NAME_RE.match(name) or low in RESERVED_REPLAY_HEADERS or low in CREDENTIAL_HEADER_NAMES
+                    or any(t in re.sub(r"[^a-z0-9]", "", low) for t in _SECRETISH)):
+                raise ValueError(f"extra_headers entry {name!r} is reserved or credential-like; use credentials")
+            if not isinstance(v, str) or any(c in v for c in "\r\n\x00") or len(v) > 256:
+                raise ValueError(f"extra_headers value for {name!r} must be a short single-line string")
+        return value
+
+    @field_validator("user_agent")
+    @classmethod
+    def _ua(cls, value: str) -> str:
+        if not value.strip() or any(c in value for c in "\r\n\x00") or len(value) > 256:
+            raise ValueError("user_agent must be a short single-line string")
+        return value
+
+
+_SECRETISH = ("auth", "token", "secret", "session", "cookie", "password", "apikey", "csrf", "xsrf", "credential")
+
+
 class StorageConfig(_Strict):
     db_path: str = ".trafficdiff/trafficdiff.db"
 
@@ -207,6 +367,7 @@ class AppConfig(_Strict):
     signals: SignalsConfig = SignalsConfig()
     noise: NoiseConfig = NoiseConfig()
     review: ReviewConfig = ReviewConfig()
+    replay: ReplayConfig = ReplayConfig()
 
 
 def load_config(path: str | Path) -> AppConfig:
