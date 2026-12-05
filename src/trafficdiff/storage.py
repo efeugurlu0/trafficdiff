@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from trafficdiff.identity import IdentityRecord, concrete_resource_hash, status_class, template_path
 

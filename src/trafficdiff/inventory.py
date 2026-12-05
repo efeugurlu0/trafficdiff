@@ -16,7 +16,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from trafficdiff.identity import ID_PLACEHOLDER, template_path  # re-exported; moved to identity
+from trafficdiff.identity import ID_PLACEHOLDER as ID_PLACEHOLDER  # re-exported; moved to identity
+from trafficdiff.identity import template_path as template_path
 from trafficdiff.storage import CaptureRow, Repository
 
 GRAPHQL_ANONYMOUS = "<anonymous>"
