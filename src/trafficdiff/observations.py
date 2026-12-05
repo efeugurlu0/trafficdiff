@@ -106,13 +106,34 @@ def _ok(status: int) -> bool:
     return 200 <= status < 300
 
 
+# Lightweight built-in heuristic, NOT a full Public Suffix List: common two-label
+# public suffixes, so `attacker.co.uk` and `victim.co.uk` are different sites.
+TWO_LABEL_PUBLIC_SUFFIXES = frozenset({
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk",
+    "com.tr", "org.tr", "gov.tr", "edu.tr", "net.tr", "gen.tr", "biz.tr", "info.tr",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+    "com.br", "net.br", "org.br", "gov.br",
+    "co.in", "net.in", "org.in", "gov.in", "ac.in",
+    "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz",
+    "co.za", "org.za", "gov.za", "ac.za",
+    "com.cn", "com.mx", "com.ar", "co.kr", "com.sg", "com.hk", "co.il", "com.pl",
+})
+
+
+def registrable_domain(host: str) -> str:
+    """Approximate registrable domain ("eTLD+1"): last two labels, or three under a known two-label suffix."""
+    labels = [x for x in host.lower().rstrip(".").split(".") if x]
+    n = 3 if len(labels) >= 3 and ".".join(labels[-2:]) in TWO_LABEL_PUBLIC_SUFFIXES else 2
+    return ".".join(labels[-n:])
+
+
 def _same_site(origin: str, host: str) -> bool:
     try:
         o = (urlsplit(origin).hostname or "").lower()
     except ValueError:
         return False
-    # same site ~ same last two DNS labels (no public-suffix list: `a.co.uk` vs `b.co.uk` count as same site)
-    return bool(o) and o.split(".")[-2:] == host.lower().split(".")[-2:]
+    return bool(o) and registrable_domain(o) == registrable_domain(host)
 
 
 def cors_profile(ex: CapturedExchange) -> str:

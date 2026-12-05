@@ -269,3 +269,43 @@ def test_redactor_keeps_only_boolean_cors_credentials_flag() -> None:
     assert r.redact_exchange(ex).response_headers == (("Access-Control-Allow-Credentials", "true"),)
     odd = _ex(resp=(("Access-Control-Allow-Credentials", "s3cr3t-synthetic"),))
     assert r.redact_exchange(odd).response_headers == (("Access-Control-Allow-Credentials", "[REDACTED]"),)
+
+
+@pytest.mark.parametrize(("host", "domain"), [
+    ("api.victim.co.uk", "victim.co.uk"), ("victim.co.uk", "victim.co.uk"), ("a.b.shop.com.tr", "shop.com.tr"),
+    ("api.target.com", "target.com"), ("target.com", "target.com"), ("co.uk", "co.uk"), ("WWW.Ex.Co.JP.", "ex.co.jp"),
+])
+def test_registrable_domain(host: str, domain: str) -> None:
+    from trafficdiff.observations import registrable_domain
+    assert registrable_domain(host) == domain
+
+
+@pytest.mark.parametrize(("host", "origin", "flagged"), [
+    ("api.victim.co.uk", "https://attacker.co.uk", True),      # different sites under co.uk
+    ("api.victim.com.tr", "https://evil.com.tr", True),
+    ("api.victim.com.au", "https://x.attacker.com.au", True),
+    ("api.shop.co.jp", "https://evil.co.jp", True),
+    ("api.example.com.br", "https://other.com.br", True),
+    ("api.example.co.in", "https://other.co.in", True),
+    ("api.example.co.nz", "https://other.co.nz", True),
+    ("api.example.co.za", "https://other.co.za", True),
+    ("api.victim.org.uk", "https://evil.org.uk", True),
+    ("api.uni.ac.uk", "https://other.ac.uk", True),
+    ("api.ministry.gov.tr", "https://other.gov.tr", True),
+    ("api.school.edu.tr", "https://evil.edu.tr", True),
+    ("api.ngo.org.tr", "https://evil.org.tr", True),
+    ("api.target.com", "https://evil.example", True),
+    ("api.victim.co.uk", "https://app.victim.co.uk", False),   # same registrable domain
+    ("api.shop.com.tr", "https://www.shop.com.tr", False),
+    ("api.target.com", "https://app.target.com", False),
+    ("api.target.com", "https://target.com", False),
+])
+def test_reflected_origin_same_site_heuristic(host: str, origin: str, flagged: bool) -> None:
+    ex = CapturedExchange(
+        method="GET", url=f"https://{host}/x", host=host, path="/x", query_keys=(), status_code=200,
+        request_headers=(("Origin", origin),),
+        response_headers=(("Access-Control-Allow-Origin", origin), ("Access-Control-Allow-Credentials", "true")),
+        response_mime="application/json", response_body="{}",
+    )
+    checks = {o.check for o in passive_observations({"m": [ex]})}
+    assert ("cors_reflected_origin_with_credentials" in checks) is flagged
