@@ -19,12 +19,17 @@ Pipelines:
   export --profile claude: findings -> Layer 2 priority-ordered, capped briefing (stdout or -o)
   show:    one finding_id -> Layer 3 redacted evidence + display-only verification templates
   mark-reviewed: IDs and/or filters -> triage plan (--dry-run writes nothing) -> one transaction
+  capture: (extra `browser`) manual login -> capture.guard (scope, mutations, denylist, per-hop
+           redirects) -> capture.explorer (Role A discovery / Role B plan replay) -> temp HAR
+           -> ingest (same pipeline as import) -> plan + coverage report -> temp cleanup
 
 Exit codes: 0 ok, 1 operational error (unknown project, bad HAR, nothing to
 diff, unknown finding / signature), 2 usage or invalid config. `replay` (active)
 additionally: 3 stopped by a scope / fail-closed safety check, 4 stopped by an
 unexpected or repeated transport failure, 5 stopped because the target pushed
 back (429, or 503 with Retry-After). Completion and `--max-requests` exit 0.
+`capture`: 0 done (limits reported, not errors), 1 failed / partial import, failed temp
+cleanup or browser failure, 2 usage or missing extra, 130 interrupted.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -50,7 +56,9 @@ from trafficdiff.dedup import build_evidence, record_diffs
 from trafficdiff.differ import diff_roles
 from trafficdiff.exporter import ExportError, export_report, write_report
 from trafficdiff.graphql import decompose_all
-from trafficdiff.ingest import Ingestor
+from trafficdiff.capture.guard import NetworkGuard
+from trafficdiff.capture.session import CaptureOutcome, ImportOutcome
+from trafficdiff.ingest import IngestProgress, Ingestor
 from trafficdiff.importer import FORMATS, CapturedExchange, CaptureImportError
 from trafficdiff.inventory import EndpointKey, endpoint_key
 from trafficdiff.matrix import (
@@ -1008,6 +1016,257 @@ def replay_results(
             typer.echo("  " + _result_line(res))
     typer.echo(f"{len(runs)} runs, {len(results)} results")
     typer.echo(REPLAY_NOTE)
+
+# --- capture (v1.1, optional extra `trafficdiff[browser]`) -------------------------------
+
+EXIT_INTERRUPTED = 130
+_ROLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def _capture_browser(guard: NetworkGuard, browser: str, headless: bool, nav_timeout: float):
+    """Context manager for the real browser (tests replace this function)."""
+    from trafficdiff.capture.pw_driver import PlaywrightBrowser
+
+    return PlaywrightBrowser(guard, browser=browser, headless=headless, navigation_timeout=nav_timeout)
+
+
+def _capture_preflight() -> None:
+    """Fail fast (exit 2) with install instructions when the extra is missing."""
+    from trafficdiff.capture.pw_driver import BrowserExtraMissing, require_playwright
+
+    try:
+        require_playwright()
+    except BrowserExtraMissing as exc:
+        _fail(str(exc), EXIT_USAGE)
+
+
+def _capture_wait() -> None:
+    typer.echo("Log in in the browser window (2FA / CAPTCHA are fine), then press Enter here to "
+               "start exploring. Nothing is recorded until you press Enter.", err=True)
+    input()
+
+
+def _capture_importer(cfg: AppConfig, project: str, role: str):
+    def run(path: Path) -> ImportOutcome:
+        progress = IngestProgress()
+        try:
+            conn = connect(cfg.storage.db_path)
+        except (StorageError, sqlite3.Error, OSError) as exc:
+            return ImportOutcome("failed", message=f"cannot open database ({type(exc).__name__})")
+        try:
+            repo = Repository(conn)
+            pid = repo.require_project(project)
+            res = _ingestor(cfg).ingest_file(repo, pid, role, path, "har", progress, source_name=path.name)
+            return ImportOutcome("imported", progress.written, progress.total, res.summary(project, role))
+        except (CaptureImportError, RedactionError) as exc:
+            return ImportOutcome("failed", 0, progress.total, str(exc))
+        except (StorageError, sqlite3.Error) as exc:
+            state = "partial" if progress.written else "failed"
+            return ImportOutcome(state, progress.written, progress.total,
+                                 f"database error ({type(exc).__name__}) after {progress.written} of "
+                                 f"{progress.total} records")
+        finally:
+            conn.close()
+    return run
+
+
+def _limit(name: str, value: int | None, default: int, lo: int, hi: int) -> int:
+    v = default if value is None else value
+    if not lo <= v <= hi:
+        _fail(f"--{name.replace('_', '-')} must be between {lo} and {hi}", EXIT_USAGE)
+    return v
+
+
+def _capture_text(out: CaptureOutcome) -> list[str]:
+    r = out.report
+    sm = r["summary"]
+    lines = [
+        f"capture {r['role']!r} ({r['mode'].replace('_', ' ')}): {sm['pages_visited']} pages visited, "
+        f"{sm['routes_ok']} routes ok, {len(r['failed_navigations'])} failed navigations, "
+        f"{sum(b['count'] for b in r['blocked_actions'])} blocked actions, "
+        f"{sum(b['count'] for b in r['blocked_requests'])} blocked requests",
+    ]
+    if sm["stopped_by"] or sm["truncated"]:
+        parts = [f"stopped by {sm['stopped_by']}"] if sm["stopped_by"] else []
+        parts += [f"{len(v)} routes cut by {k}" for k, v in sorted(sm["truncated"].items())]
+        lines.append("limits: " + "; ".join(parts))
+    cmp_ = r.get("comparison")
+    if cmp_:
+        lines.append(f"A/B vs {cmp_['source_role']!r}: {len(cmp_['shared'])} shared, "
+                     f"{len(cmp_['a_only'])} only in {cmp_['source_role']!r}, {len(cmp_['b_only'])} only in "
+                     f"{r['role']!r}")
+    net = r["network"]
+    lines.append(f"HAR: {net['har_entries']} entries recorded ({net['not_recorded_assets']} assets not recorded, "
+                 f"{net['requests_sent']} requests sent)")
+    imp = r["import"]
+    if imp["state"] == "imported":
+        lines.append(imp["message"])
+    elif imp["state"] == "skipped_empty":
+        lines.append("import: nothing recorded, nothing imported")
+    else:
+        lines.append(f"import {imp['state'].upper()}: {imp['records_written']} of {imp['records_total']} records "
+                     f"written. {imp['message']}")
+    if out.plan_path:
+        lines.append(f"plan: {out.plan_path}")
+    lines.append(f"coverage: {out.coverage_path}")
+    lines.append(_temp_line(r["temp_files"]))
+    return lines
+
+
+def _temp_line(t: dict[str, object]) -> str:
+    if t.get("state") == "deleted":
+        return (f"temp files: {t.get('files_deleted', 0)} deleted and temp directory removed "
+                "(ordinary deletion, not a secure erase)")
+    return f"temp files: CLEANUP FAILED, still present: {', '.join(map(str, t.get('leftover', [])))}"
+
+
+@app.command()
+def capture(
+    ctx: typer.Context,
+    project: ProjectOpt,
+    role: Annotated[str, typer.Option("--role", "-r", help="Role label for this browser session, e.g. A.")],
+    start_url: Annotated[str | None, typer.Option(
+        "--start-url", help="Where exploration starts (its origin is the navigation scope). "
+                            "With --plan, defaults to the plan's start route.")] = None,
+    login_url: Annotated[str | None, typer.Option(
+        "--login-url", help="Page opened for manual login (default: the start URL).")] = None,
+    plan_file: Annotated[Path | None, typer.Option(
+        "--plan", help="Role A's discovery-plan.json: replay its routes as this role instead of exploring.")] = None,
+    no_login: Annotated[bool, typer.Option("--no-login", help="Skip the manual login pause (unauthenticated role).")] = False,
+    max_pages: Annotated[int | None, typer.Option("--max-pages", help="Pages to open (default 50, max 1000).")] = None,
+    max_depth: Annotated[int | None, typer.Option("--max-depth", help="Link depth (default 3, max 10).")] = None,
+    max_requests: Annotated[int | None, typer.Option(
+        "--max-requests", help="Requests let through while exploring (default 500, max 10000).")] = None,
+    max_duration: Annotated[int | None, typer.Option(
+        "--max-duration", help="Seconds of exploration, login excluded (default 600, max 3600).")] = None,
+    allow_path: Annotated[list[str] | None, typer.Option(
+        "--allow-path", help="Only navigate under this path prefix (repeatable).")] = None,
+    deny_path: Annotated[list[str] | None, typer.Option(
+        "--deny-path", help="Never navigate under this path prefix (repeatable).")] = None,
+    login_host: Annotated[list[str] | None, typer.Option(
+        "--login-host", help="Extra host allowed during manual login only, e.g. an SSO provider.")] = None,
+    allow_mutations: Annotated[bool, typer.Option(
+        "--allow-mutations", help="Let POST/PUT/PATCH/DELETE through while exploring (off by default).")] = False,
+    allow_graphql_reads: Annotated[bool, typer.Option(
+        "--allow-graphql-reads", help="Let a POST through only if it is a GraphQL query (never a mutation).")] = False,
+    allow_websockets: Annotated[bool, typer.Option(
+        "--allow-websockets", help="Allow in-scope WebSocket / EventSource connections.")] = False,
+    strict_assets: Annotated[bool, typer.Option(
+        "--strict-assets", help="Block third-party scripts, styles, fonts and images entirely.")] = False,
+    record_assets: Annotated[bool, typer.Option(
+        "--record-assets", help="Also record in-scope static assets in the HAR.")] = False,
+    browser: Annotated[str, typer.Option("--browser", help="chromium, firefox or webkit.")] = "chromium",
+    headless: Annotated[bool, typer.Option("--headless", help="No window (only with --no-login).")] = False,
+    out_dir: Annotated[Path | None, typer.Option(
+        "--out-dir", help="Where the plan and coverage go (default .trafficdiff/capture/<project>/<role>).")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the coverage report as JSON.")] = False,
+) -> None:
+    """Deterministic browser capture: manual login, guarded in-scope exploration, HAR -> import -> cleanup.
+
+    Role A explores and writes discovery-plan.json; other roles replay it with --plan,
+    reaching each route only through links on their own pages.
+    """
+    from trafficdiff.capture.denylist import Denylist
+    from trafficdiff.capture.explorer import Limits
+    from trafficdiff.capture.plan import PlanError, load_plan
+    from trafficdiff.capture.policy import ScopeRules
+    from trafficdiff.capture.routes import has_parameters, origin_of
+    from trafficdiff.capture.session import CaptureRequest, output_dir, run_capture
+    from trafficdiff.capture.workspace import TempWorkspace
+    from trafficdiff.config import CaptureConfig, ScopeConfig
+
+    cfg = _config(ctx)
+    cc = cfg.capture
+    if not _ROLE_RE.match(role):
+        _fail("--role must be 1-64 chars: letters, digits, '_', '.', '-'", EXIT_USAGE)
+    if browser not in ("chromium", "firefox", "webkit"):
+        _fail("--browser must be chromium, firefox or webkit", EXIT_USAGE)
+    if headless and not no_login:
+        _fail("--headless needs --no-login (manual login requires a visible window)", EXIT_USAGE)
+    try:
+        extra = CaptureConfig(allow_paths=allow_path or [], deny_paths=deny_path or [], login_hosts=login_host or [])
+    except ValueError as exc:
+        _fail(f"invalid capture option: {exc}".splitlines()[0] + " (use /path prefixes and host.tld patterns)",
+              EXIT_USAGE)
+    limits = Limits(
+        max_pages=_limit("max_pages", max_pages, cc.max_pages, 1, 1000),
+        max_depth=_limit("max_depth", max_depth, cc.max_depth, 0, 10),
+        max_requests=_limit("max_requests", max_requests, cc.max_requests, 1, 10000),
+        max_duration=_limit("max_duration", max_duration, cc.max_duration, 10, 3600),
+        samples_per_route=cc.samples_per_route,
+    )
+    plan = None
+    if plan_file is not None:
+        try:
+            plan = load_plan(plan_file)
+        except PlanError as exc:
+            _fail(str(exc), EXIT_USAGE)
+        if plan.project != project:
+            _fail(f"plan was made for project {plan.project!r}, not {project!r}", EXIT_USAGE)
+        if start_url is None:
+            if has_parameters(plan.start_route) or "?" in plan.start_route or "#" in plan.start_route:
+                _fail("the plan's start route has parameters; give this role's own --start-url", EXIT_USAGE)
+            start_url = plan.origin + plan.start_route
+    if not start_url:
+        _fail("--start-url is required (or --plan)", EXIT_USAGE)
+    origin = origin_of(start_url)
+    hosts = HostMatcher(cfg.scope)
+    if origin is None or not hosts.is_url_allowed(start_url):
+        _fail("--start-url must be an http(s) URL on a host in scope.allowed_hosts", EXIT_USAGE)
+    if plan is not None and str(origin) != plan.origin:
+        _fail(f"--start-url must be on the plan's origin {plan.origin}", EXIT_USAGE)
+    login_hosts = list(dict.fromkeys([*cc.login_hosts, *extra.login_hosts]))
+    login_matcher = HostMatcher(ScopeConfig(allowed_hosts=login_hosts)) if login_hosts else None
+    if login_url is not None:
+        if no_login:
+            _fail("--login-url and --no-login cannot be combined", EXIT_USAGE)
+        if not (hosts.is_url_allowed(login_url) or (login_matcher and login_matcher.is_url_allowed(login_url))):
+            _fail("--login-url must be on a host in scope.allowed_hosts or --login-host", EXIT_USAGE)
+    rules = ScopeRules(
+        origin=origin, hosts=hosts, denylist=Denylist(cc.deny_words),
+        allow_paths=tuple(dict.fromkeys([*cc.allow_paths, *extra.allow_paths])),
+        deny_paths=tuple(dict.fromkeys([*cc.deny_paths, *extra.deny_paths])),
+        login_hosts=login_matcher, allow_mutations=allow_mutations, allow_graphql_reads=allow_graphql_reads,
+        allow_websockets=allow_websockets, strict_assets=strict_assets, record_assets=record_assets,
+    )
+    if not rules.navigation_allowed(start_url):
+        _fail("--start-url is outside --allow-path / --deny-path", EXIT_USAGE)
+    with _repo(cfg) as repo:  # unknown project: fail before any browser starts
+        repo.require_project(project)
+    _capture_preflight()
+
+    root = Path(".trafficdiff")
+    req = CaptureRequest(
+        project=project, role=role, start_url=start_url, rules=rules, limits=limits,
+        out_dir=out_dir or output_dir(root, project, role), login_url=login_url, manual_login=not no_login,
+        plan=plan,
+    )
+    workspace = TempWorkspace(root)
+    try:
+        out = run_capture(
+            req, open_browser=lambda guard: _capture_browser(guard, browser, headless, cc.navigation_timeout),
+            wait_for_login=_capture_wait, importer=_capture_importer(cfg, project, role),
+            workspace=workspace, clock=time.monotonic,
+        )
+    except KeyboardInterrupt:
+        typer.echo("interrupted: nothing imported", err=True)
+        typer.echo(_temp_line(workspace.cleanup_result.as_dict()), err=True)
+        raise typer.Exit(EXIT_INTERRUPTED) from None
+    except EOFError:
+        typer.echo(_temp_line(workspace.cleanup_result.as_dict()), err=True)
+        _fail("no terminal input for the login pause; use --no-login for an unauthenticated role", EXIT_USAGE)
+    except Exception as exc:  # noqa: BLE001 - browser / filesystem errors; messages never carry page data
+        from trafficdiff.capture.pw_driver import BrowserError
+
+        typer.echo(_temp_line(workspace.cleanup_result.as_dict()), err=True)
+        _fail(str(exc) if isinstance(exc, BrowserError) else f"capture failed ({type(exc).__name__})")
+    if as_json:
+        typer.echo(json.dumps(out.report, indent=2, sort_keys=True))
+    else:
+        for line in _capture_text(out):
+            typer.echo(line)
+    if not out.ok:
+        raise typer.Exit(EXIT_ERROR)
 
 
 if __name__ == "__main__":  # pragma: no cover

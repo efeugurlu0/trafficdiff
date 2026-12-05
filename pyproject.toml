@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+browser = ["playwright>=1.48,<2"]
 
 [project.scripts]
 trafficdiff = "trafficdiff.cli:app"
