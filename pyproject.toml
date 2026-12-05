@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "trafficdiff"
 version = "0.1.0"
 description = "Local-first, passive HAR traffic analyzer and structural JSON differ"
-readme = "SPEC.md"
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "typer>=0.12",
