@@ -11,6 +11,9 @@ Pipelines:
   signals: storage -> normalizer (Phase B) -> passive review signals
            (identifier overlap, mass-assignment surface; never findings)
   export:  storage -> exporter (budgeted md/json + compact matrix + signals) -> file on disk
+  replay:  capture file (RAM) -> replay.scrub (auth swap, pre-send gate) -> dry-run report, or
+           replay.hostguard (DNS once, IP pin) -> replay.transport -> replay.outcome
+           -> replay.persist (Phase A) -> storage (origin='replay'; hidden unless --include-replay)
 
 Exit codes: 0 ok, 1 operational error (unknown project, bad HAR, nothing to
 diff, unknown signature), 2 usage or invalid config.
@@ -18,8 +21,11 @@ diff, unknown signature), 2 usage or invalid config.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -29,14 +35,14 @@ from typing import Annotated, NoReturn
 import typer
 
 from trafficdiff import __version__
+from trafficdiff.annotate import annotate
 from trafficdiff.config import AppConfig, ConfigError, HostMatcher, load_config
 from trafficdiff.dedup import build_evidence, record_diffs
 from trafficdiff.differ import diff_roles
 from trafficdiff.exporter import ExportError, export_report, write_report
 from trafficdiff.graphql import decompose_all
-from trafficdiff.identity import concrete_resource_hash, graphql_variables
 from trafficdiff.importer import FORMATS, CapturedExchange, CaptureImportError, import_capture
-from trafficdiff.inventory import EndpointKey, endpoint_key, graphql_operation
+from trafficdiff.inventory import EndpointKey, endpoint_key
 from trafficdiff.matrix import (
     BoundaryMatrix,
     RoleMatrix,
@@ -56,10 +62,8 @@ from trafficdiff.normalizer import Normalizer
 from trafficdiff.priority import PRIORITY_NOTE, rank
 from trafficdiff.redactor import REDACTION_FAILED, RedactionError, Redactor
 from trafficdiff.signals import (
-    WRITE_METHODS,
     ReviewSignals,
     Sighting,
-    body_key_paths,
     build_signals,
     endpoint_label,
     extract_identifiers,
@@ -68,6 +72,16 @@ from trafficdiff.signals import (
     render_signals_md,
     summarize_signals,
 )
+from trafficdiff.priority import is_unauthenticated
+from trafficdiff.identity import RESOURCE_REF_LEN
+from trafficdiff.replay.hostguard import Resolver, system_resolver
+from trafficdiff.replay.outcome import NOTE as REPLAY_NOTE
+from trafficdiff.replay.persist import persist_run
+from trafficdiff.replay.reader import read_sources
+from trafficdiff.replay.runner import PlannedRequest, ReplaySettings, Runner
+from trafficdiff.replay.runner import plan as replay_plan
+from trafficdiff.replay.scrub import RoleCredentials, ScrubPolicy
+from trafficdiff.replay.transport import PinnedTransport, Transport
 from trafficdiff.storage import AnomalyRow, CaptureIn, CaptureRow, Repository, StorageError, connect
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE = 0, 1, 2
@@ -251,14 +265,7 @@ def _prepare_file(
 
 def _annotate(ex: CapturedExchange, id_key: bytes) -> CapturedExchange:
     """Derive value-free request features from the Phase A-redacted request body."""
-    keys = body_key_paths(ex.request_body, ex.request_mime) if ex.method.upper() in WRITE_METHODS else ()
-    op = graphql_operation(ex.method, ex.path, ex.request_body)
-    variables = graphql_variables(ex.request_body) if op else None
-    return ex.model_copy(update={
-        "graphql_operation": op,
-        "request_key_paths": keys,
-        "concrete_resource_hash": concrete_resource_hash(id_key, ex.host, ex.path, ex.url, op, variables),
-    })
+    return annotate(ex, id_key)
 
 
 def _capture_in(ex: CapturedExchange, label: str, source: str) -> CaptureIn:
@@ -341,20 +348,26 @@ def diff(
 Sides = tuple[tuple[CapturedExchange, ...], tuple[CapturedExchange, ...]]
 
 
-def _load_sides(cfg: AppConfig, repo: Repository, pid: int, a: str, b: str) -> Sides:
+def _load_sides(cfg: AppConfig, repo: Repository, pid: int, a: str, b: str, include_replay: bool = False) -> Sides:
     """Phase B normalized captures for both labels (stored captures are Phase A redacted)."""
-    return _load_role(cfg, repo, pid, a), _load_role(cfg, repo, pid, b)
+    return _load_role(cfg, repo, pid, a, include_replay), _load_role(cfg, repo, pid, b, include_replay)
 
 
-def _load_role(cfg: AppConfig, repo: Repository, pid: int, label: str) -> tuple[CapturedExchange, ...]:
-    """Phase B normalized captures for one auth context, minus `noise.ignore_paths`."""
+def _load_role(cfg: AppConfig, repo: Repository, pid: int, label: str,
+               include_replay: bool = False) -> tuple[CapturedExchange, ...]:
+    """Phase B normalized captures for one auth context, minus `noise.ignore_paths`.
+
+    Replay rows (v0.4) are only read with `include_replay`; they then come first for their role.
+    """
     norm = Normalizer(cfg.normalization, cfg.redaction.placeholder_order)
     noise = NoiseFilter(cfg.noise)
-    return norm.normalize_all(_exchange(r) for r in repo.list_captures(pid, label) if not noise.ignores_path(r.path))
+    rows = repo.list_captures(pid, label, include_replay=include_replay)
+    return norm.normalize_all(_exchange(r) for r in rows if not noise.ignores_path(r.path))
 
 
-def _sides(cfg: AppConfig, repo: Repository, pid: int, project: str, a: str, b: str) -> Sides:
-    side_a, side_b = _load_sides(cfg, repo, pid, a, b)
+def _sides(cfg: AppConfig, repo: Repository, pid: int, project: str, a: str, b: str,
+           include_replay: bool = False) -> Sides:
+    side_a, side_b = _load_sides(cfg, repo, pid, a, b, include_replay)
     for label, side in ((a, side_a), (b, side_b)):
         if not side:
             _fail(f"no captures for label {label!r} in project {project!r}")
@@ -370,6 +383,8 @@ def _first_by_key(items: tuple[CapturedExchange, ...]) -> dict[EndpointKey, Capt
 
 # --- matrix ----------------------------------------------------------------------------------
 
+IncludeReplayOpt = Annotated[bool, typer.Option(
+    "--include-replay", help="Also read stored replay responses (v0.4); they come first for their role.")]
 RolesOpt = Annotated[str | None, typer.Option(
     "--roles", help="Comma-separated auth contexts for the N-role matrix (e.g. admin,member,guest,unauth); "
                     "`all` = every role label in the project.")]
@@ -386,16 +401,16 @@ def _parse_roles(value: str) -> list[str] | None:
 
 
 def _role_matrix(cfg: AppConfig, repo: Repository, pid: int, project: str,
-                 roles: list[str] | None, strict: bool = True) -> RoleMatrix | None:
+                 roles: list[str] | None, strict: bool = True, include_replay: bool = False) -> RoleMatrix | None:
     """N-role matrix over the given (or all) auth contexts."""
-    known = repo.list_roles(pid)
+    known = repo.list_roles(pid, include_replay=include_replay)
     if roles is None:
         roles = known
     elif strict:
         for label in roles:
             if label not in known:
                 _fail(f"no captures for label {label!r} in project {project!r}")
-    sides = {r: _load_role(cfg, repo, pid, r) for r in roles}
+    sides = {r: _load_role(cfg, repo, pid, r, include_replay) for r in roles}
     if len(roles) < 2 or not any(sides.values()):
         if strict:
             _fail(f"project {project!r} needs captures for at least two auth contexts")
@@ -412,6 +427,7 @@ def matrix(
     roles: RolesOpt = None,
     fmt: Annotated[str, typer.Option("--format", "-f", help="md or json.")] = "md",
     output: Annotated[Path | None, typer.Option("--output", "-o", help="Write to file instead of stdout.")] = None,
+    include_replay: IncludeReplayOpt = False,
 ) -> None:
     """Authorization Boundary Matrix (observations only).
 
@@ -429,11 +445,11 @@ def matrix(
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
         if a is not None and b is not None:
-            side_a, side_b = _sides(cfg, repo, pid, project, a, b)
+            side_a, side_b = _sides(cfg, repo, pid, project, a, b, include_replay)
             m2: BoundaryMatrix | None = build_matrix(side_a, side_b, a, b)
             mn: RoleMatrix | None = None
         else:
-            m2, mn = None, _role_matrix(cfg, repo, pid, project, role_list)
+            m2, mn = None, _role_matrix(cfg, repo, pid, project, role_list, include_replay=include_replay)
     if m2 is not None:
         text = render_matrix_json(m2) if fmt == "json" else render_matrix_md(m2)
         summary = f"{len(m2.rows)} endpoints: {summarize(m2.rows) or 'none'}"
@@ -462,20 +478,22 @@ def _export_pair(rows: list[AnomalyRow], a: str | None, b: str | None) -> tuple[
 
 
 def _export_matrix(
-    cfg: AppConfig, repo: Repository, pid: int, rows: list[AnomalyRow], a: str | None, b: str | None
+    cfg: AppConfig, repo: Repository, pid: int, rows: list[AnomalyRow], a: str | None, b: str | None,
+    include_replay: bool = False,
 ) -> BoundaryMatrix | None:
     """Matrix for export: explicit --a/--b, else the single role pair recorded by `diff`."""
     pair = _export_pair(rows, a, b)
     if pair is None:
         return None
-    side_a, side_b = _load_sides(cfg, repo, pid, *pair)
+    side_a, side_b = _load_sides(cfg, repo, pid, *pair, include_replay=include_replay)
     if not side_a and not side_b:
         return None
     return build_matrix(side_a, side_b, *pair)
 
 
 def _default_export_matrix(
-    cfg: AppConfig, repo: Repository, pid: int, project: str, rows: list[AnomalyRow], a: str | None, b: str | None
+    cfg: AppConfig, repo: Repository, pid: int, project: str, rows: list[AnomalyRow], a: str | None, b: str | None,
+    include_replay: bool = False,
 ) -> BoundaryMatrix | RoleMatrix | None:
     """Export matrix without --roles.
 
@@ -484,12 +502,12 @@ def _default_export_matrix(
     matrix over every role label in the database.
     """
     if a is not None and b is not None:
-        return _export_matrix(cfg, repo, pid, rows, a, b)
+        return _export_matrix(cfg, repo, pid, rows, a, b, include_replay)
     pair = _export_pair(rows, None, None)
-    known = repo.list_roles(pid)
+    known = repo.list_roles(pid, include_replay=include_replay)
     if pair is not None and sorted(pair) == known:
-        return _export_matrix(cfg, repo, pid, rows, None, None)
-    return _role_matrix(cfg, repo, pid, project, None, strict=False)
+        return _export_matrix(cfg, repo, pid, rows, None, None, include_replay)
+    return _role_matrix(cfg, repo, pid, project, None, strict=False, include_replay=include_replay)
 
 
 # --- signals ---------------------------------------------------------------------------------
@@ -568,6 +586,7 @@ def export(
     a: Annotated[str | None, typer.Option("--a", help="Role A label for the matrix and signals.")] = None,
     b: Annotated[str | None, typer.Option("--b", help="Role B label for the matrix and signals.")] = None,
     roles: RolesOpt = None,
+    include_replay: IncludeReplayOpt = False,
 ) -> None:
     """Write a budgeted, redacted md/json report to disk (sorted by Review Priority, R0 first)."""
     cfg = _config(ctx)
@@ -582,9 +601,10 @@ def export(
         n_endpoints = len(repo.list_endpoints(pid))
         bm: BoundaryMatrix | RoleMatrix | None = None
         if with_matrix and roles is not None:
-            bm = _role_matrix(cfg, repo, pid, project, _parse_roles(roles), strict=False)
+            bm = _role_matrix(cfg, repo, pid, project, _parse_roles(roles), strict=False,
+                              include_replay=include_replay)
         elif with_matrix:
-            bm = _default_export_matrix(cfg, repo, pid, project, rows, a, b)
+            bm = _default_export_matrix(cfg, repo, pid, project, rows, a, b, include_replay)
         pair = _export_pair(rows, a, b) if with_signals else None
         sig = _signals(cfg, repo, pid, *pair) if pair is not None else None
     try:
@@ -637,6 +657,191 @@ def list_cmd(
     typer.echo(f"{len(rows)} findings")
     if rows:
         typer.echo(PRIORITY_NOTE)
+
+# --- replay (v0.4) ----------------------------------------------------------------------------
+#
+# Controlled replay lives in `trafficdiff.replay`; this command only wires it. Dry-run is the
+# default and performs no DNS lookup, opens no socket and writes nothing to the database.
+
+def _replay_transport(ca_bundle: str | None) -> Transport:
+    return PinnedTransport(ca_bundle)
+
+
+_replay_resolver: Resolver = system_resolver
+_replay_clock = time.monotonic
+_replay_sleep = time.sleep
+
+
+def _role_credentials(cfg: AppConfig, role: str, active: bool) -> RoleCredentials:
+    """Operator credentials for the target role: `env:VAR` values, read from the environment only when active."""
+    conf = cfg.replay.credentials.get(role)
+    has_any = conf is not None and bool(conf.headers or conf.query or conf.body)
+    if is_unauthenticated(role, cfg.review.unauthenticated_roles):
+        if has_any:
+            _fail(f"role {role!r} is unauthenticated; remove its replay.credentials entry", EXIT_USAGE)
+        return RoleCredentials(role)
+    if conf is None or not has_any:
+        _fail(f"no replay.credentials configured for role {role!r} (use env:VAR references), "
+              "or use an unauthenticated role label", EXIT_USAGE)
+    missing = [v for v in conf.env_vars() if not os.environ.get(v)]
+    if active and missing:
+        _fail(f"credential environment variable(s) not set: {', '.join(missing)}", EXIT_USAGE)
+
+    def value(ref: str) -> str:
+        var = ref[4:]
+        return os.environ.get(var, "") if active else f"[env:{var}]"
+
+    return RoleCredentials(
+        role,
+        headers={k: value(v) for k, v in conf.headers.items()},
+        query={k: value(v) for k, v in conf.query.items()},
+        body={k: value(v) for k, v in conf.body.items()},
+    )
+
+
+def _plan_line(p: PlannedRequest) -> str:
+    d = p.describe()
+    q = f"?{','.join(d['query_keys'])}" if d.get("query_keys") else ""  # type: ignore[arg-type]
+    head = f"#{p.seq:<4} {d['decision']:<9} {d['method']:<6} {d['host']}{d['path']}{q}"
+    if p.outbound is None:
+        return f"{head}  ({p.refusal})"
+    creds = ",".join(d["credentials"]) or "none"  # type: ignore[arg-type]
+    return f"{head}  headers={len(d['header_names'])} credentials={creds}"  # type: ignore[arg-type]
+
+
+@app.command()
+def replay(
+    ctx: typer.Context,
+    files: Annotated[list[str], typer.Argument(help="Source capture file(s): .har or Burp XML.", show_default=False)],
+    project: ProjectOpt,
+    source_role: Annotated[str, typer.Option("--source-role", help="Role label the capture was recorded as "
+                                                                 "(the baseline).")],
+    as_role: Annotated[str, typer.Option("--as-role", help="Target role to replay as (credentials from "
+                                                         "replay.credentials, or none for unauth roles).")],
+    allow_active: Annotated[bool, typer.Option("--allow-active", help="Actually send requests (default: dry-run).")]
+    = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Plan only (the default).")] = False,
+    allow_mutations: Annotated[bool, typer.Option("--allow-mutations",
+                                                  help="Also replay POST/PUT/PATCH/DELETE (default: GET only).")]
+    = False,
+    max_requests: Annotated[int, typer.Option("--max-requests", min=1, max=1000)] = 25,
+    rate: Annotated[float, typer.Option("--rate", min=0.01, max=10.0, help="Requests per second.")] = 1.0,
+    concurrency: Annotated[int, typer.Option("--concurrency", min=1, max=4)] = 1,
+    timeout: Annotated[float, typer.Option("--timeout", min=0.1, max=120.0, help="Per-request deadline, seconds.")]
+    = 10.0,
+    max_response_bytes: Annotated[int, typer.Option("--max-response-bytes", min=1, max=50 * 1024 * 1024)]
+    = 1024 * 1024,
+    max_request_bytes: Annotated[int, typer.Option("--max-request-bytes", min=0, max=1024 * 1024)] = 64 * 1024,
+    follow_redirects: Annotated[int, typer.Option("--follow-redirects", min=0, max=5)] = 0,
+    ca_bundle: Annotated[Path | None, typer.Option("--ca-bundle", exists=True, dir_okay=False,
+                                                   help="Extra CA bundle (lab targets); TLS checks stay on.")]
+    = None,
+    endpoint: Annotated[str | None, typer.Option("--endpoint", help="Only this path template.")] = None,
+    fmt: Annotated[str, typer.Option("--format", "-f", help="Capture format: auto, har or burp-xml.")] = "auto",
+    as_json: Annotated[bool, typer.Option("--json", help="Print the masked report as JSON.")] = False,
+) -> None:
+    """Controlled replay of captured requests as another role (dry-run unless --allow-active).
+
+    Only for explicitly authorized, in-scope programs. Never a vulnerability verdict.
+    """
+    cfg = _config(ctx)
+    if allow_active and dry_run:
+        _fail("--dry-run and --allow-active are mutually exclusive", EXIT_USAGE)
+    if fmt not in ("auto", *FORMATS):
+        _fail(f"--format must be one of: auto, {', '.join(FORMATS)}", EXIT_USAGE)
+    if not source_role.strip() or not as_role.strip():
+        _fail("--source-role and --as-role must not be empty", EXIT_USAGE)
+    active = allow_active
+    if active and not cfg.replay.allowed_hosts:
+        _fail("replay.allowed_hosts is empty: list the exact hosts you are authorized to test", EXIT_USAGE)
+    creds = _role_credentials(cfg, as_role, active)
+    settings = ReplaySettings(
+        active=active, allow_mutations=allow_mutations, max_requests=max_requests, rate=rate,
+        concurrency=concurrency, timeout=timeout, max_response_bytes=max_response_bytes,
+        max_request_bytes=max_request_bytes, follow_redirects=follow_redirects,
+    )
+    redactor = Redactor(cfg.redaction)
+    policy = ScrubPolicy(cfg.replay, redactor, allow_mutations, max_request_bytes)
+    try:
+        selection = read_sources(files, HostMatcher(cfg.scope), NoiseFilter(cfg.noise), fmt, endpoint)
+    except CaptureImportError as exc:
+        _fail(str(exc))
+    planned = replay_plan(selection.requests, policy, creds, max_requests)
+    eligible = sum(1 for p in planned if p.eligible)
+    mode = "active" if active else "dry-run"
+    if not active:
+        if as_json:
+            typer.echo(json.dumps({"mode": mode, "target_role": as_role, "source_role": source_role,
+                                   "requests": [p.describe() for p in planned]}, indent=2, sort_keys=True))
+        else:
+            for p in planned:
+                typer.echo(_plan_line(p))
+            typer.echo(f"dry-run: {eligible} eligible, {len(planned) - eligible} refused of {len(planned)} "
+                       f"({selection.out_of_scope} out of scope, {selection.duplicates} duplicates); nothing sent")
+        typer.echo(REPLAY_NOTE)
+        return
+    with _repo(cfg) as repo:
+        pid = repo.require_project(project)
+        id_key = repo.identifier_key(pid)
+        run_id = repo.create_replay_run(pid, "active", source_role, as_role, settings.public(), __version__)
+        runner = Runner(settings, policy, _replay_transport(str(ca_bundle) if ca_bundle else None),
+                        _replay_resolver, cfg.replay.allow_private_networks, _replay_clock, _replay_sleep)
+        report = runner.run(planned)
+        counts = persist_run(repo, pid, run_id, report, redactor, id_key, source_role, as_role,
+                             cfg.review.unauthenticated_roles)
+        refused = counts.get("refused", 0) + counts.get("destination_rejected", 0)
+        repo.finish_replay_run(run_id, len(planned), report.sent, refused, counts.get("transport_error", 0),
+                               report.stop_reason)
+        rows = repo.list_replay_results(pid, run_id)
+    if as_json:
+        typer.echo(json.dumps({"mode": mode, "run": run_id, "stop_reason": report.stop_reason,
+                               "results": rows}, indent=2, sort_keys=True))
+    else:
+        for r in rows:
+            typer.echo(_result_line(r))
+        summary = ", ".join(f"{v} {k}" for k, v in sorted(counts.items()))
+        stop = f"; stopped: {report.stop_reason}" if report.stop_reason else ""
+        typer.echo(f"replay run {run_id}: {report.sent} requests sent ({summary}){stop}")
+    typer.echo(REPLAY_NOTE)
+
+
+def _result_line(r: dict[str, object]) -> str:
+    ref = str(r.get("concrete_resource_hash") or "")[:RESOURCE_REF_LEN] or "-"
+    status = r["status_code"] if r["status_code"] is not None else "-"
+    obs = r["response_observation"] or r["reason"] or "-"
+    return (f"#{r['seq']:<4} {r['outcome']:<22} {r['http_method']:<6} {r['endpoint_identity']} [{ref}]  "
+            f"{status} vs baseline {r['baseline_status']} ({r['baseline_comparison']}, structure "
+            f"{r['structure_comparison']})  {obs}  {r['review_priority'] or '-'}")
+
+
+@app.command("replay-results")
+def replay_results(
+    ctx: typer.Context,
+    project: ProjectOpt,
+    run: Annotated[int | None, typer.Option("--run", help="Only this replay run id.")] = None,
+    fmt: Annotated[str, typer.Option("--format", "-f", help="md or json.")] = "md",
+) -> None:
+    """Stored replay runs and outcomes (identity fields and neutral observations only)."""
+    cfg = _config(ctx)
+    if fmt not in ("md", "json"):
+        _fail("--format must be 'md' or 'json'", EXIT_USAGE)
+    with _repo(cfg) as repo:
+        pid = repo.require_project(project)
+        runs = [r for r in repo.list_replay_runs(pid) if run is None or r["id"] == run]
+        if run is not None and not runs:
+            _fail(f"unknown replay run {run} in project {project!r}")
+        results = repo.list_replay_results(pid, run)
+    if fmt == "json":
+        typer.echo(json.dumps({"runs": runs, "results": results, "note": REPLAY_NOTE}, indent=2, sort_keys=True))
+        return
+    for r in runs:
+        typer.echo(f"run {r['id']}  {r['mode']}  {r['source_role']} -> {r['target_role']}  planned {r['planned']}, "
+                   f"sent {r['sent']}, refused {r['refused']}, errors {r['errors']}"
+                   + (f", stopped: {r['stop_reason']}" if r["stop_reason"] else ""))
+        for res in (x for x in results if x["run_id"] == r["id"]):
+            typer.echo("  " + _result_line(res))
+    typer.echo(f"{len(runs)} runs, {len(results)} results")
+    typer.echo(REPLAY_NOTE)
 
 
 if __name__ == "__main__":  # pragma: no cover
