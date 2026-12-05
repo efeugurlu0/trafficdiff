@@ -359,10 +359,23 @@ signature_id = sha256(f"{method}:{endpoint_template}:{','.join(sorted(diff_paths
   evidence and the review state are kept.
 - Evidence is compact JSON containing each role's status, header names and
   redacted body. It passes a final JWT and email guard.
+- **Finding IDs (v1.0).** `finding_id = "df_" + signature_id` for diff findings; for
+  replay results that received a response, `finding_id = "rp_" +
+  sha256(json(["trafficdiff/replay-finding/v1", method, endpoint_identity,
+  operation_identity, concrete_resource_hash, source_role, auth_context, status_code,
+  baseline_status, baseline_comparison, structure_comparison,
+  response_observation]))[:16]`. Review Priority, review state, notes, export format,
+  run id, sequence and timestamps are excluded, so IDs survive restarts, repeated
+  exports, priority changes and triage. The role pair is not part of `df_` IDs (one
+  dedup row per structural finding, as before). Replay IDs use the per-project keyed
+  resource hash, so they are stable within one project database.
+- **Review state.** Diff findings keep it in `anomalies.reviewed`; replay findings in
+  `finding_reviews.reviewed_at`. Notes for both live in `finding_reviews.note`,
+  redacted before storage. `reviewed_at` keeps its first value.
 
 ## 7. Data model (SQLite)
 
-The schema version is tracked with `PRAGMA user_version = 4`, foreign keys are on,
+The schema version is tracked with `PRAGMA user_version = 5`, foreign keys are on,
 and every connection sets `PRAGMA secure_delete = ON` (replaced or deleted content
 is zeroed rather than left in free pages).
 Opening a v1 database upgrades it in one transaction: identity columns are added
@@ -378,7 +391,11 @@ transaction: `replay_runs` and `replay_results` are created, `captures` gains
 `replay_run_id`, and the `exchange_identity` view gains `origin`. Each step adds
 only missing objects, so a repeated or interrupted migration is safe (an
 interrupted one rolls back to v3 and completes on the next open). A newer version
-than supported is refused.
+than supported is refused. Opening a v4 database (v0.4) upgrades it to 5 in one
+transaction: `anomalies.finding_id` and `replay_results.finding_id` are added and
+backfilled (unique index per project on anomalies), and `finding_reviews` is
+created. No evidence is rewritten; a repeat is a no-op and an interrupted upgrade
+rolls back to v4.
 
 **No raw IDs at rest.** Before a capture is written, ID path segments (numeric,
 UUID, 16+ hex) and ID-valued query parameters become `{id}` in `url` and `path`,
@@ -404,8 +421,9 @@ missing / null / empty stay distinct) and `authorization_outcome` (status code, 
 | `identifier_sightings` | `capture_id`, `kind` (`marker`/`email`/`uuid`/`token`), `id_hash`, `json_path`; never raw values |
 | `project_keys` | `project_id`, random `hmac_key` for identifier hashing |
 | `replay_runs` | `project_id`, `mode`, `source_role`, `target_role`, `settings` (non-secret limits as JSON), `planned`/`sent`/`refused`/`errors`, `stop_reason`, `tool_version` |
-| `replay_results` | `run_id`, `seq`, `source_fingerprint` (HMAC), `endpoint_identity`, `http_method`, `operation_identity`, `concrete_resource_hash`, `auth_context`, `source_role`, `outcome`, `reason`, `status_code`, `baseline_status`, `baseline_comparison`, `structure_comparison`, `response_observation`, `review_priority`, `response_bytes`, `truncated`, `redirect_hops`, `capture_id`, `baseline_capture_id`; never a URL, header value or body |
-| `anomalies` | `signature_id TEXT NOT NULL`, `classification` and `confidence` (CHECK-constrained), `anomaly_types`, `diff_paths`, `diff_summary`, `redacted_evidence`, `limitations`, `occurrence_count INTEGER NOT NULL DEFAULT 1`, `first_seen_at`, `last_seen_at`, `reviewed INTEGER NOT NULL DEFAULT 0`, `reviewed_at TEXT`, `review_priority` (`R0`–`R3`); `UNIQUE(project_id, signature_id)` |
+| `replay_results` | `run_id`, `seq`, `source_fingerprint` (HMAC), `endpoint_identity`, `http_method`, `operation_identity`, `concrete_resource_hash`, `auth_context`, `source_role`, `outcome`, `reason`, `status_code`, `baseline_status`, `baseline_comparison`, `structure_comparison`, `response_observation`, `review_priority`, `response_bytes`, `truncated`, `redirect_hops`, `capture_id`, `baseline_capture_id`, `finding_id` (`rp_...`, v5; null when no response); never a URL, header value or body |
+| `finding_reviews` | `project_id`, `finding_id` (primary key together), `reviewed_at` (replay findings), `note` (redacted, at most 500 chars), `updated_at` |
+| `anomalies` | `finding_id` (`df_...`, v5), `signature_id TEXT NOT NULL`, `classification` and `confidence` (CHECK-constrained), `anomaly_types`, `diff_paths`, `diff_summary`, `redacted_evidence`, `limitations`, `occurrence_count INTEGER NOT NULL DEFAULT 1`, `first_seen_at`, `last_seen_at`, `reviewed INTEGER NOT NULL DEFAULT 0`, `reviewed_at TEXT`, `review_priority` (`R0`–`R3`); `UNIQUE(project_id, signature_id)` |
 
 The uniqueness constraint is composite rather than global, so two projects can
 hold the same signature.
@@ -453,6 +471,10 @@ mass-assignment candidates and passive security observations; the rest are
 counted in `omitted`. An empty signal
 set adds nothing. `--no-signals` turns it off.
 
+**Claude profile (v1.0).** `export --profile claude` is a separate, bounded
+briefing (see §13); the report above is unchanged when `--profile` is absent, and
+`--limit`, `--priority` and `--unreviewed-only` are usage errors without it.
+
 ## 9. CLI
 
 ```text
@@ -466,7 +488,12 @@ trafficdiff signals --project <name> --a <label_a> --b <label_b> [--format md|js
 trafficdiff export --project <name> --format md|json --budget 8000 [--include-reviewed]
                    [--matrix|--no-matrix] [--signals|--no-signals] [--a <label_a> --b <label_b>]
                    [--roles <a,b,...>|all] [-o <file>]
-trafficdiff mark-reviewed <signature_id> --project <name>
+trafficdiff export --project <name> --profile claude [--format md|json] [--limit 20] [--priority R0,R1]
+                   [--unreviewed-only] [--include-replay] [-o <file>]
+trafficdiff status --project <name> [--json] [--include-replay]
+trafficdiff show <finding_id> --project <name> [--json] [--include-replay]
+trafficdiff mark-reviewed [<finding_id|signature_id>...] --project <name> [--endpoint <template|glob>]
+                   [--priority R0,R1] [--signal-type <kind,...>] [--note <text>] [--dry-run] [--include-replay]
 trafficdiff list --project <name> [--unreviewed]
 trafficdiff replay <file.har|file.xml>... --project <name> --source-role <label> --as-role <label>
                    [--allow-active | --dry-run] [--allow-mutations] [--max-requests 25] [--rate 1.0]
@@ -488,6 +515,13 @@ resolved from the working directory.
 | `0` | Success |
 | `1` | Operational error: unknown or duplicate project, unreadable or unsafe capture file, no captures for a label, unknown signature |
 | `2` | Usage error, or missing or invalid config |
+| `3` | Active `replay` stopped by a scope / fail-closed safety check (rejected destination, failed redirect check, cross-origin redirect with credentials, runtime pre-send refusal) |
+| `4` | Active `replay` stopped by an unexpected transport failure or repeated transport errors |
+| `5` | Active `replay` stopped because the target pushed back (429, or 503 with `Retry-After`) |
+
+Completion and reaching `--max-requests` exit `0`, as do dry-runs and plan-time
+refusals (for example a mutation without `--allow-mutations`). Precedence is
+3 > 4 > 5; the reason is printed to stderr.
 
 ## 10. Design trade-offs
 
@@ -554,6 +588,15 @@ resolved from the working directory.
 - Migration tests cover fresh databases, v1 upgrades with and without Phase 2A
   columns, idempotency and rollback on failure.
 
+- v1.0 tests: v0.1-v0.4 outputs (inventory, diff, list, matrix, signals,
+  export md/json, replay dry-run, replay-results) are compared byte for byte with
+  golden outputs generated by the v0.4.0 release (`tests/fixtures/v04_golden`, see
+  `tests/gen_v04_golden.py`); finding ID stability, collisions (10,000 synthetic
+  findings per kind) and the v4 -> v5 migration (backfill, data preserved,
+  idempotent, rollback); every replay exit code through the CLI; canary leak checks
+  over `status`, the Claude briefing (md/json), `show` (text/json), all templates
+  and stored notes; and an end-to-end workflow (HAR + Burp import -> mock replay ->
+  status -> briefing -> show -> mark-reviewed dry-run and live -> status).
 - Replay tests (v0.4) use in-memory fakes for the resolver, the connect function,
   the TLS context and the transport. An autouse fixture makes every DNS lookup and
   socket connect raise in every test, and fails a test that attempted one, so the
@@ -654,3 +697,57 @@ environment and writes nothing to the database.
   replay only targets what the operator lists.
 - IDNA uses Python's built-in IDNA 2003 codec.
 - Replay rows add no identifier sightings, so `signals` remains capture-only.
+
+## 13. Analyst workflow (v1.0)
+
+Three layers with strictly separated purpose and size. All read redacted storage
+only and add a final JWT / email guard; none is a vulnerability verdict.
+
+**Layer 1, `status`.** Roles with capture counts, total requests, unique
+endpoints, findings by Review Priority (total / unreviewed), reviewed vs
+unreviewed, and up to 10 unreviewed R0/R1 finding IDs. Replay data appears as one
+"N runs stored (hidden)" line unless `--include-replay`, which adds run count,
+sent count, replay findings and the last run's summary. Never a body, evidence
+block or raw capture field. `--json` is a single compact line.
+
+**Layer 2, `export --profile claude`.** Findings sorted R0 -> R3, then structural
+first, then occurrence count, then `finding_id`; filtered by `--priority` and
+`--unreviewed-only`; capped by `--limit` (default 20). Each record: `finding_id`,
+priority, kind, method, endpoint, tags, roles, statuses, classification /
+confidence, signal types, up to 5 ID-scrubbed diff paths (+ count), occurrences,
+review state, note (first 120 chars), resource linkage counts and a `curl`
+template. A truncation footer gives the remaining count per priority and how to
+expand. Output goes to stdout unless `-o`. JSON schema `trafficdiff.claude-briefing/v1`.
+
+**Layer 3, `show <finding_id>`.** One finding: differences (diff summary with
+ID-scrubbed paths, or replay comparisons and observation), baseline vs compared
+structure with every value replaced by its JSON type (bounded: depth 6, 30 keys per
+object, 250 nodes), passive observations for the endpoint's captures (plus the
+replayed response), concrete-resource-hash linkage per role (12-char keyed
+prefixes, shared count), review note, `curl` and raw HTTP templates, limitations.
+Accepts a full `df_`/`rp_` ID or a bare 16-hex signature.
+
+**Endpoint tags.** Whole-word keyword rules over path words (split on separators
+and camelCase, adjacent words joined, ID placeholders and host ignored) and the
+GraphQL operation: `auth`, `admin`, `billing`, `export`, `upload`, `graphql`,
+`user_profile`. Computed at read time; nothing is stored.
+
+**Verification templates.** Display-only; built from an allowlist, never by
+copying stored values. URL = stored scheme + host (+ port; userinfo dropped), path
+template with ID segments as `<RESOURCE_ID>` and other value-like segments as
+`<VALUE>`, every query value `<VALUE>`. Credential headers the role sent (or, for
+replay findings, the headers `replay.credentials` injects) become
+`<ROLE_<LABEL>_COOKIE|AUTH|API_KEY|...>`; unauthenticated roles get none. Bodies
+come from stored request key paths with `<VALUE>` leaves (ID-like keys `<KEY>`;
+GraphQL keeps only the operation name). A fail-closed check (redactor text pass,
+JWT, email, UUID, long hex, 6+ digit runs, caller-supplied forbidden strings)
+replaces a failing template with "template unavailable".
+
+**Bulk triage, `mark-reviewed`.** IDs and filters (`--endpoint` exact or glob over
+`host/path`, `/path` or `METHOD host/path`; `--priority`; `--signal-type` over diff
+kinds, classifications, replay observations and comparisons) combine with AND; at
+least one is required. Unknown IDs fail the command before any write. The plan
+lists newly reviewed, note-updated and unchanged IDs; `--dry-run` prints it and
+writes nothing; a live run applies it in one transaction. Notes go through the
+Phase A free-text redaction, a loose `key: value` pass, high-entropy / UUID /
+long-hex sweeps, control-character stripping and a 500-character cap.

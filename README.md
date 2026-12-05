@@ -8,6 +8,12 @@ it never calls any LLM/API, and no command sends a request except the opt-in
 `replay --allow-active` (v0.4), which is gated, rate-limited and meant only for
 explicitly authorized, in-scope programs. It never emits vulnerability verdicts.
 
+v1.0 adds an analyst workflow built for minimal tokens and reproducible evidence:
+`status` (Layer 1 dashboard), `export --profile claude` (Layer 2 briefing) and
+`show <finding_id>` (Layer 3 evidence), stable evidence-based finding IDs,
+lightweight endpoint tags, display-only verification templates and safe bulk
+triage with `mark-reviewed`.
+
 ## What it solves
 
 Reviewing raw HAR files by hand (or pasting them into an LLM) is slow, token-hungry
@@ -183,6 +189,53 @@ observation (`login_page`, `soft_404`, `spa_fallback`, `json_resource_response`,
 stored as captures of the target role (`origin = 'replay'`); every existing command
 ignores them unless `--include-replay` is given, so v0.3.1 outputs are unchanged.
 
+### Analyst workflow (v1.0)
+
+Three layers, each a strict step up in detail and size:
+
+```bash
+trafficdiff status -p demo [--json] [--include-replay]             # Layer 1: counts + finding IDs only
+trafficdiff export -p demo --profile claude [-f md|json] [--limit 20] [--priority R0,R1] \
+                   [--unreviewed-only] [--include-replay] [-o brief.md]   # Layer 2: capped briefing
+trafficdiff show df_84624d6c774fec8f -p demo [--json] [--include-replay]  # Layer 3: one finding
+trafficdiff mark-reviewed [ID...] -p demo [--endpoint '*/admin/*'] [--priority R2,R3] \
+                   [--signal-type value_changed] [--note "checked"] [--dry-run] [--include-replay]
+```
+
+- **`status`** prints roles with request counts, unique endpoints, R0-R3 counts
+  (total / unreviewed), reviewed vs unreviewed, and up to 10 unreviewed R0/R1
+  finding IDs. It never prints a body, evidence block or raw capture field. Without
+  `--include-replay` replay data is one line ("N runs stored (hidden)").
+- **`export --profile claude`** prints (stdout unless `-o`) a priority-ordered
+  briefing: one compact record per finding (ID, priority, tags, endpoint, roles,
+  statuses, diff kinds and up to 5 ID-scrubbed paths, resource linkage counts,
+  review state and note, a display-only `curl` template). `--limit` defaults to 20;
+  a footer counts what was left out and how to expand it. Reviewed findings are
+  shown and marked unless `--unreviewed-only`. JSON is compact (one finding per line).
+  Without `--profile` the export is exactly the v0.4 report.
+- **`show`** prints one finding: baseline vs compared structure (every value
+  replaced by its JSON type), status and shape differences, passive CORS / Cache /
+  JWT observations for that endpoint, `concrete_resource_hash` linkage (12-char
+  keyed prefixes), the review note and both a `curl` and a raw HTTP template.
+  Replay findings (`rp_...`) need `--include-replay`.
+- **Finding IDs** are evidence-based and never change with priority, review state,
+  notes, export format or run order: diff findings are `df_<signature_id>` (the
+  v0.x signature, so old IDs keep working, also as a bare 16-hex value), replay
+  findings are `rp_` + a hash of method, endpoint, operation, resource hash, roles,
+  statuses, comparisons and observation (run and sequence excluded).
+- **Endpoint tags** (`auth`, `admin`, `billing`, `export`, `upload`, `graphql`,
+  `user_profile`) come from whole-word path / GraphQL operation keyword rules.
+- **Verification templates** are built from an allowlist and never copy a stored
+  value: `<RESOURCE_ID>` for ID segments, `<VALUE>` for every query and body value,
+  `<ROLE_B_COOKIE>` / `<ROLE_B_AUTH>` / `<ROLE_B_API_KEY>` for credentials. A final
+  check replaces the template with "template unavailable" if anything looks like a
+  secret or concrete ID. TrafficDiff never executes them.
+- **`mark-reviewed`** combines IDs and filters with AND and needs at least one of
+  them. `--dry-run` prints the exact matches and writes nothing; repeated runs are
+  idempotent ("changed 0"). Notes are secret- and identifier-redacted and capped
+  at 500 characters before they reach SQLite. `mark-reviewed <signature_id>`
+  behaves exactly as before.
+
 ### Noise filtering
 
 Optional, empty by default (nothing suppressed):
@@ -255,8 +308,13 @@ dedup all see `POST api.target.com/graphql::GetBilling` and
 default, capped at 15% of the budget (matrix 25%), so findings keep at least 60%.
 
 Reports go to `.trafficdiff/exports/<project>.<fmt>` by default.
-Exit codes: `0` ok, `1` operational error (unknown project, unreadable HAR, …),
-`2` usage error or invalid config.
+Exit codes: `0` ok, `1` operational error (unknown project, unreadable HAR, unknown
+finding, …), `2` usage error or invalid config. Active `replay` (v1.0): `0` when the
+run completes or reaches `--max-requests`, `3` when a scope or fail-closed safety
+check stopped it (rejected destination, failed redirect check, cross-origin
+redirect with credentials, runtime pre-send refusal), `4` on an unexpected or
+repeated transport failure, `5` when the target pushed back (429, or 503 with
+`Retry-After`). Precedence 3 > 4 > 5; dry-run always exits `0`.
 
 ## Sample report
 
@@ -292,6 +350,9 @@ A finding for the `json_schema_diff.json` scenario (Role A's users carry
   sensitive header replaced). Any error while handling raw data aborts the whole
   file before anything is written, with a fixed error message that carries no
   captured data or chained traceback.
+- **v1.0 outputs.** `status`, the Claude briefing (md/json), `show` (text/json) and
+  every `curl` / raw HTTP template are canary-tested for secrets and concrete IDs;
+  review notes are redacted before storage.
 - **Zero-secret leak suite.** Canary secrets in headers, cookies, URLs, JSON,
   multipart, base64, JWTs, GraphQL batches and Burp XML are searched for in the
   SQLite file and its `-wal`/`-shm` files (WAL mode), Markdown/JSON reports,
