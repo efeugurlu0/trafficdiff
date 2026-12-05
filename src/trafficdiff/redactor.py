@@ -5,15 +5,38 @@ importer -> redactor -> storage). Structure is preserved: headers keep their
 names and order, `Set-Cookie` stays present as `[COOKIE]`, and JSON bodies keep
 every key, nesting level and array length; only leaf values are replaced.
 Phase B placeholders (UUID, timestamps, hex IDs) are NOT touched here.
+
+Hardened coverage (all inside the fixed four steps):
+- Sensitive keys = configured `sensitive_json_keys` plus a built-in set that
+  cannot be configured away: substrings (password, passwd, secret, token,
+  apikey, session, sessid, csrf, xsrf, credential, privatekey) and whole key
+  words (sid, sess, pwd), so `connect.sid`, `PHPSESSID`, `JSESSIONID`,
+  `ASP.NET_SessionId`, `xsrf`, `id_token`, ... are all covered without
+  matching words like `side` or `assessment`.
+- JSON: every nesting level; string leaves that hold stringified JSON,
+  query/form text or base64 are redacted recursively (bounded depth). A body
+  too deep to parse or walk is replaced by `[REDACTED]` (fail closed).
+- Query strings, `application/x-www-form-urlencoded` and `key=value` text:
+  keys are URL-decoded before matching; values are decoded (up to 3 layers) and
+  redacted recursively, e.g. a redirect URL carrying `access_token`.
+- `multipart/form-data`: parts named by a sensitive key are blanked; other
+  parts are redacted by their own content type.
+- `Basic`/`Bearer` credentials anywhere, and base64/base64url tokens whose
+  decoded text is a `user:pass` pair, holds a JWT, or holds JSON/text with
+  secrets or PII.
+- URL path segments get the same text redaction; `path` is kept in sync.
+Request bodies are not captured by the importer, so they never reach SQLite.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import re
 from collections.abc import Callable, Iterable
 from typing import Any
-from urllib.parse import unquote_plus, urlsplit, urlunsplit
+from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlsplit, urlunsplit
 
 from trafficdiff.config import RedactionConfig
 from trafficdiff.importer import CapturedExchange, Header
@@ -43,11 +66,68 @@ PHONE_RE = re.compile(
     r")(?![\w.-])"
 )
 
+# Built-in sensitive keys, always active on top of `sensitive_json_keys`.
+BUILTIN_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "password", "passwd", "secret", "token", "apikey", "session", "sessid",
+    "csrf", "xsrf", "credential", "privatekey",
+)
+BUILTIN_KEY_WORDS = frozenset({"sid", "sess", "pwd"})
+
+AUTH_SCHEME_RE = re.compile(r"(?i)\b(Basic|Bearer)(\s+)([A-Za-z0-9._~+/=-]{6,})")
+# base64 / base64url candidates; decoded content decides whether it is a secret
+B64_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{12,}={0,2}(?![A-Za-z0-9+/_=-])")
+CRED_PAIR_RE = re.compile(r"[^\s:]{1,256}:(?!//)\S{1,256}")
+# key=value pairs in free text (form bodies, HTML, headers, fragments, cookies)
+KV_RE = re.compile(r"(?<![A-Za-z0-9%_.\[\]-])([A-Za-z0-9%_.\[\]-]+)=([^&\s\"'<>;,#]*)")
+FORM_RE = re.compile(r"[^\s=&]+=[^\s&]*(?:&[^\s=&]+=[^\s&]*)*")
+BOUNDARY_RE = re.compile(r'(?i)boundary="?([^";\s]+)"?')
+PART_NAME_RE = re.compile(r'(?i)\bname="([^"]*)"')
+PART_TYPE_RE = re.compile(r"(?im)^content-type:[ \t]*([^\r\n]+)")
+PART_SPLIT_RE = re.compile(r"\A(\r?\n)?(.*?)(\r?\n\r?\n)(.*?)(\r?\n)?\Z", re.S)
+MAX_DEPTH = 4  # nested decode layers (JSON-in-string, base64, URL encoding)
+URL_SAFE = "[]/:@,;!*'()~"
+
 Step = Callable[[CapturedExchange], CapturedExchange]
 
 
 def _norm_key(key: str) -> str:
     return re.sub(r"[^a-z0-9]", "", key.lower())
+
+
+def _key_words(key: str) -> set[str]:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", key)
+    return {w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w}
+
+
+def _url_decode(text: str, plus: bool = True) -> str:
+    """Decode up to 3 percent-encoding layers (double-encoded redirects)."""
+    for _ in range(3):
+        if "%" not in text and not (plus and "+" in text):
+            break
+        decoded = unquote_plus(text) if plus else unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def _b64_decode(token: str) -> str | None:
+    """Strict base64/base64url decode to printable UTF-8 text, else None."""
+    raw = token.rstrip("=")
+    if len(raw) % 4 == 1:
+        return None
+    padded = raw + "=" * (-len(raw) % 4)
+    alphabet = "-_" if ("-" in raw or "_" in raw) else "+/"
+    if alphabet == "-_" and ("+" in raw or "/" in raw):
+        return None
+    try:
+        data = base64.b64decode(padded, altchars=alphabet.encode(), validate=True)
+        text = data.decode("utf-8")
+    except (binascii.Error, ValueError):
+        return None
+    if not text or not all(c.isprintable() or c in "\r\n\t" for c in text):
+        return None
+    return text
 
 
 class Redactor:
@@ -56,12 +136,8 @@ class Redactor:
     def __init__(self, cfg: RedactionConfig) -> None:
         self.cfg = cfg
         self._sensitive_headers = {h.lower() for h in cfg.sensitive_headers}
-        self._key_tokens = tuple(t for t in (_norm_key(k) for k in cfg.sensitive_json_keys) if t)
-        alt = "|".join(re.escape(k) for k in sorted(cfg.sensitive_json_keys, key=len, reverse=True))
-        # key=value pairs inside non-JSON text (form bodies, HTML, query-like strings)
-        self._kv_re = re.compile(
-            rf"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.-]*(?:{alt})[A-Za-z0-9_.-]*=)([^&\s\"'<>;]+)"
-        ) if alt else None
+        configured = (t for t in (_norm_key(k) for k in cfg.sensitive_json_keys) if t)
+        self._key_tokens = tuple(dict.fromkeys((*configured, *BUILTIN_KEY_SUBSTRINGS)))
         self._steps: dict[str, Step] = {
             "sensitive_headers": self._step_sensitive_headers,
             "set_cookie": self._step_set_cookie,
@@ -81,7 +157,9 @@ class Redactor:
 
     def is_sensitive_key(self, key: str) -> bool:
         norm = _norm_key(key)
-        return bool(norm) and any(tok in norm for tok in self._key_tokens)
+        if not norm:
+            return False
+        return any(tok in norm for tok in self._key_tokens) or bool(_key_words(key) & BUILTIN_KEY_WORDS)
 
     def is_sensitive_header(self, name: str) -> bool:
         return name.lower() in self._sensitive_headers or self.is_sensitive_key(name)
@@ -132,57 +210,167 @@ class Redactor:
             return [self._redact_leaves(v) for v in value]
         return None if value is None else REDACTED
 
-    def redact_json(self, value: Any) -> Any:
+    def redact_json(self, value: Any, depth: int = 0) -> Any:
         if isinstance(value, dict):
             out: dict[str, Any] = {}
             for k, v in value.items():
                 new_key = self.redact_pii_text(k)
                 while new_key in out:  # e.g. two email-keyed entries
                     new_key += "#"
-                out[new_key] = self._redact_leaves(v) if self.is_sensitive_key(k) else self.redact_json(v)
+                out[new_key] = self._redact_leaves(v) if self.is_sensitive_key(k) else self.redact_json(v, depth)
             return out
         if isinstance(value, list):
-            return [self.redact_json(v) for v in value]
+            return [self.redact_json(v, depth) for v in value]
         if isinstance(value, str):
-            return self.redact_pii_text(value)
+            return self.redact_text(value, depth)
         return value
 
-    def redact_kv_text(self, text: str) -> str:
-        if self._kv_re is not None:
-            text = self._kv_re.sub(lambda m: m.group(1) + REDACTED, text)
+    # free text: nested JSON, key=value pairs, auth schemes, base64, PII
+
+    def redact_text(self, text: str, depth: int = 0) -> str:
+        if not text:
+            return text
+        if depth > MAX_DEPTH:
+            return self.redact_pii_text(JWT_RE.sub(JWT, text))
+        nested = self._redact_embedded_json(text, depth)
+        if nested is not None:
+            return nested
+        text = JWT_RE.sub(JWT, text)
+        text = KV_RE.sub(lambda m: self._kv(m, depth), text)
+        text = AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", text)
+        text = B64_RE.sub(lambda m: REDACTED if self._b64_secret(m.group(0), depth) else m.group(0), text)
         return self.redact_pii_text(text)
 
-    def redact_body(self, body: str | None) -> str | None:
+    def redact_kv_text(self, text: str) -> str:  # backwards-compatible name
+        return self.redact_text(text)
+
+    def _redact_embedded_json(self, text: str, depth: int) -> str | None:
+        stripped = text.strip()
+        if stripped[:1] not in ("{", "["):
+            return None
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            return None
+        except RecursionError:
+            return REDACTED
+        if not isinstance(data, dict | list):
+            return None
+        try:
+            red = self.redact_json(data, depth + 1)
+        except RecursionError:
+            return REDACTED
+        return text if red == data else json.dumps(red, ensure_ascii=False)
+
+    def _kv(self, m: re.Match[str], depth: int) -> str:
+        key, value = m.group(1), m.group(2)
+        if self.is_sensitive_key(_url_decode(key)):
+            return f"{key}={REDACTED}" if value else m.group(0)
+        decoded = _url_decode(value)
+        if decoded == value:
+            return m.group(0)
+        cleaned = self.redact_text(decoded, depth + 1)
+        return m.group(0) if cleaned == decoded else f"{key}={quote(cleaned, safe=URL_SAFE)}"
+
+    def _b64_secret(self, token: str, depth: int) -> bool:
+        text = _b64_decode(token)
+        if text is None:
+            return False
+        if CRED_PAIR_RE.fullmatch(text) or JWT_RE.search(text):
+            return True
+        return self.redact_text(text, depth + 1) != text
+
+    def redact_form(self, text: str, depth: int = 0) -> str:
+        """`a=1&b=2` (query or x-www-form-urlencoded): decode keys and values, redact, re-encode."""
+        out: list[str] = []
+        for piece in text.split("&"):
+            key, sep, value = piece.partition("=")
+            if not sep:
+                out.append(self.redact_text(piece, depth + 1))
+                continue
+            if self.is_sensitive_key(_url_decode(key)):
+                out.append(f"{key}={REDACTED}")
+                continue
+            decoded = _url_decode(value)
+            cleaned = self.redact_text(decoded, depth + 1)
+            out.append(f"{key}={quote_plus(cleaned, safe=URL_SAFE)}" if cleaned != decoded else piece)
+        return "&".join(out)
+
+    def redact_multipart(self, body: str, boundary: str, depth: int = 0) -> str:
+        delim = "--" + boundary
+        pieces = body.split(delim)
+        out = [self.redact_text(pieces[0], depth + 1)]  # preamble
+        for piece in pieces[1:]:
+            if piece.startswith("--"):  # closing delimiter + epilogue
+                out.append("--" + self.redact_text(piece[2:], depth + 1))
+                continue
+            m = PART_SPLIT_RE.match(piece)
+            if m is None:
+                out.append(self.redact_text(piece, depth + 1))
+                continue
+            lead, head, sep, content, tail = m.groups()
+            name = PART_NAME_RE.search(head)
+            ctype = PART_TYPE_RE.search(head)
+            if name and self.is_sensitive_key(name.group(1)):
+                content = REDACTED if content else content
+            else:
+                content = self.redact_body(content, ctype.group(1) if ctype else "", depth + 1) or content
+            out.append(f"{lead or ''}{self.redact_pii_text(head)}{sep}{content}{tail or ''}")
+        return delim.join(out)
+
+    @staticmethod
+    def _boundary(mime: str, body: str) -> str | None:
+        if "multipart/" in mime.lower():
+            m = BOUNDARY_RE.search(mime)
+            if m:
+                return m.group(1)
+        first = body.lstrip("\r\n").split("\n", 1)[0].rstrip("\r")
+        if first.startswith("--") and len(first) > 2 and re.search(r"(?i)content-disposition:", body):
+            return first[2:]
+        return None
+
+    def redact_body(self, body: str | None, mime: str = "", depth: int = 0) -> str | None:
         if not body:
             return body
         try:
             data = json.loads(body)
+        except RecursionError:
+            return REDACTED  # too deep to inspect safely: fail closed
         except ValueError:
-            return self.redact_kv_text(body)
-        return json.dumps(self.redact_json(data), ensure_ascii=False)
+            pass
+        else:
+            try:
+                return json.dumps(self.redact_json(data, depth), ensure_ascii=False)
+            except RecursionError:
+                return REDACTED
+        boundary = self._boundary(mime, body)
+        if boundary:
+            return self.redact_multipart(body, boundary, depth)
+        if "x-www-form-urlencoded" in mime.lower() or FORM_RE.fullmatch(body.strip()):
+            return self.redact_form(body.strip(), depth)
+        return self.redact_text(body, depth)
+
+    def redact_path(self, path: str) -> str:
+        segments = []
+        for seg in path.split("/"):
+            decoded = _url_decode(seg, plus=False)
+            cleaned = self.redact_text(decoded)
+            segments.append(seg if cleaned == decoded else quote(cleaned, safe=URL_SAFE))
+        return "/".join(segments)
 
     def redact_url(self, url: str) -> str:
         parts = urlsplit(url)
-        pairs: list[str] = []
-        for piece in parts.query.split("&") if parts.query else []:
-            key, sep, value = piece.partition("=")
-            if sep and self.is_sensitive_key(unquote_plus(key)):
-                pairs.append(f"{key}={REDACTED}")
-                continue
-            decoded = unquote_plus(value)
-            cleaned = self.redact_pii_text(decoded)  # catches percent-encoded PII
-            pairs.append(f"{key}={cleaned}" if cleaned != decoded else piece)
-        query = self.redact_pii_text("&".join(pairs))
-        path = self.redact_pii_text(parts.path)
-        return urlunsplit((parts.scheme, parts.netloc, path, query, ""))
+        query = self.redact_pii_text(self.redact_form(parts.query)) if parts.query else ""
+        return urlunsplit((parts.scheme, parts.netloc, self.redact_path(parts.path), query, ""))
 
     def _step_sensitive_json_keys_pii(self, ex: CapturedExchange) -> CapturedExchange:
         return ex.model_copy(
             update={
                 "url": self.redact_url(ex.url),
-                "request_headers": tuple((n, self.redact_pii_text(v)) for n, v in ex.request_headers),
-                "response_headers": tuple((n, self.redact_pii_text(v)) for n, v in ex.response_headers),
-                "response_body": self.redact_body(ex.response_body),
+                "path": self.redact_path(ex.path),
+                "request_headers": tuple((n, self.redact_text(v)) for n, v in ex.request_headers),
+                "response_headers": tuple((n, self.redact_text(v)) for n, v in ex.response_headers),
+                "response_body": self.redact_body(ex.response_body, ex.response_mime),
             }
         )
 
@@ -195,6 +383,7 @@ class Redactor:
         return ex.model_copy(
             update={
                 "url": sub(ex.url),
+                "path": sub(ex.path),
                 "request_headers": tuple((n, sub(v)) for n, v in ex.request_headers),
                 "response_headers": tuple((n, sub(v)) for n, v in ex.response_headers),
                 "response_body": None if ex.response_body is None else sub(ex.response_body),
