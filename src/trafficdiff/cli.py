@@ -21,7 +21,10 @@ Pipelines:
   mark-reviewed: IDs and/or filters -> triage plan (--dry-run writes nothing) -> one transaction
 
 Exit codes: 0 ok, 1 operational error (unknown project, bad HAR, nothing to
-diff, unknown finding / signature), 2 usage or invalid config.
+diff, unknown finding / signature), 2 usage or invalid config. `replay` (active)
+additionally: 3 stopped by a scope / fail-closed safety check, 4 stopped by an
+unexpected or repeated transport failure, 5 stopped because the target pushed
+back (429, or 503 with Retry-After). Completion and `--max-requests` exit 0.
 """
 
 from __future__ import annotations
@@ -84,13 +87,14 @@ from trafficdiff.replay.hostguard import Resolver, system_resolver
 from trafficdiff.replay.outcome import NOTE as REPLAY_NOTE
 from trafficdiff.replay.persist import persist_run
 from trafficdiff.replay.reader import read_sources
-from trafficdiff.replay.runner import PlannedRequest, ReplaySettings, Runner
+from trafficdiff.replay.runner import PlannedRequest, ReplaySettings, Runner, RunReport
 from trafficdiff.replay.runner import plan as replay_plan
 from trafficdiff.replay.scrub import RoleCredentials, ScrubPolicy
 from trafficdiff.replay.transport import PinnedTransport, Transport
 from trafficdiff.storage import AnomalyRow, CaptureIn, CaptureRow, Repository, StorageError, connect
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE = 0, 1, 2
+EXIT_REPLAY_SAFETY, EXIT_REPLAY_TRANSPORT, EXIT_REPLAY_PUSHBACK = 3, 4, 5
 
 app = typer.Typer(
     name="trafficdiff",
@@ -956,6 +960,34 @@ def replay(
         stop = f"; stopped: {report.stop_reason}" if report.stop_reason else ""
         typer.echo(f"replay run {run_id}: {report.sent} requests sent ({summary}){stop}")
     typer.echo(REPLAY_NOTE)
+    code = replay_exit_code(report)
+    if code != EXIT_OK:
+        typer.echo(f"replay stopped early ({report.stop_reason or 'safety check'}): exit {code}", err=True)
+        raise typer.Exit(code)
+
+
+REPLAY_SAFETY_STOPS = frozenset({"destination_rejected", "redirect_validation_failed",
+                                 "cross_origin_redirect_with_credentials"})
+REPLAY_TRANSPORT_STOPS = frozenset({"repeated_transport_errors", "transport_failure"})
+REPLAY_PUSHBACK_STOPS = frozenset({"target_rate_limited", "target_unavailable"})
+
+
+def replay_exit_code(report: RunReport) -> int:
+    """0 = completed or stopped at --max-requests; 3 safety / scope; 4 transport; 5 target pushback.
+
+    A runtime refusal of an eligible request (pre-send gate) is a fail-closed safety stop
+    too, even though the run continues. Precedence: 3 > 4 > 5.
+    """
+    reasons = {report.stop_reason} if report.stop_reason else set()
+    runtime_refusal = any(r.outcome == "refused" and r.planned.eligible for r in report.results)
+    if reasons & REPLAY_SAFETY_STOPS or runtime_refusal or any(
+            r.outcome == "destination_rejected" for r in report.results):
+        return EXIT_REPLAY_SAFETY
+    if reasons & REPLAY_TRANSPORT_STOPS:
+        return EXIT_REPLAY_TRANSPORT
+    if reasons & REPLAY_PUSHBACK_STOPS:
+        return EXIT_REPLAY_PUSHBACK
+    return EXIT_OK
 
 
 def _result_line(r: dict[str, object]) -> str:
