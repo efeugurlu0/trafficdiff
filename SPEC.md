@@ -1,223 +1,258 @@
-# TrafficDiff CLI — Milestone 1 Engineering Specification
+# TrafficDiff — Design Document
 
-You are building **TrafficDiff CLI**, a local-first, strictly passive HTTP traffic analyzer and JSON structural diffing tool in Python 3.12+.
+## 1. Purpose
 
-CRITICAL EXECUTION RULE: Do NOT write any code or create any files yet. Read this entire specification, then execute **Step 1 ONLY** (architecture blueprint). STOP immediately after Step 1 and wait for my explicit approval. Violating this rule (writing files early) is a failure.
+TrafficDiff is a local, strictly passive Python CLI for access-boundary review.
+It takes HAR captures recorded by two accounts (Role A and Role B) against the
+same application, removes secrets and volatile noise, and reports where the
+**structure** of their JSON responses differs. The output is a compact,
+redacted, size-budgeted Markdown or JSON report.
 
----
+It makes no network requests, replays nothing and calls no LLM or external API.
 
-## 0. WORKSPACE ISOLATION & CONTEXT HYGIENE RULES
+### Goals
+- Deterministic: the same inputs always yield the same findings and report bytes.
+- Safe by default: secrets are redacted before anything touches disk.
+- Low noise: pagination, timestamps, IDs and per-request headers do not create findings.
+- Honest output: findings are observations, never "confirmed vulnerabilities".
 
-To prevent token waste and instruction conflicts from any previously installed repositories, global prompts, skills, or MCP servers:
+### Non-goals
+- Active testing of any kind: HTTP clients, replay, fuzzing, crawling or payloads.
+- Input formats other than HAR (for example Burp XML).
+- A web dashboard or any hosted component.
 
-- **Single-Directory Boundary:** Operate strictly inside the current working directory (`./`). Do NOT read, scan, import, reference, or modify any external repositories, parent folders, or unrelated files on disk.
-- **Never Delete External Data:** Do NOT delete, move, or alter any external repositories or global configuration files outside this project directory.
-- **Override Conflicting Instructions:** Ignore any unrelated global security/scanning workflows, external repo playbooks, or non-essential MCP tool definitions during development. Treat this `SPEC.md` as the sole source of truth.
-- **No Unnecessary Context Loading:** Do not inspect unrelated files or call external MCP tools while building TrafficDiff CLI.
+## 2. Architecture
 
----
+A `src/` layout package on Python 3.12+, using `typer` (CLI), `pydantic` v2 and
+`PyYAML` (config), and stdlib `sqlite3` (storage). Modules have one job each and
+depend only on modules earlier in this list:
 
-## 1. PROJECT GOAL
+| # | Module | Responsibility |
+|---|---|---|
+| 1 | `config` | YAML schema and validation; anchored host allowlist matcher |
+| 2 | `importer` | Pure HAR parser and scope filter; it never redacts |
+| 3 | `storage` | SQLite schema, migrations, typed repository layer |
+| 4 | `inventory` | Path templating and endpoint grouping |
+| 5 | `redactor` | Phase A: security-critical redaction |
+| 6 | `normalizer` | Phase B: noise reduction and canonical form |
+| 7 | `differ` | Role A vs Role B structural diff and classification |
+| 8 | `dedup` | Deterministic signatures, evidence and occurrence counting |
+| 9 | `exporter` | Budgeted Markdown and JSON reports |
+| 10 | `cli` | Command surface; the only module that wires the others together |
 
-Eliminate unnecessary LLM token consumption during API and access-boundary review by moving deterministic HTTP parsing, response normalization, JSON structural comparison, deduplication, and secret redaction into a fast local CLI tool.
+Core logic has no CLI dependency, so other front ends (a read-only query tool,
+HAR producers, a ranker) can reuse it unchanged.
 
-The tool does **NOT** call any LLM API. It processes locally captured standard **HAR (`.har`)** files (e.g., from browser DevTools or Playwright `record_har` exports) and writes compact, redacted, token-budgeted JSON/Markdown anomaly summaries to disk for on-demand inspection.
+## 3. Pipeline
 
----
-
-## 2. STRICT MILESTONE 1 SCOPE
-
-### In Scope
-- CLI-only, 100% offline/passive Python 3.12+ package (`src/trafficdiff/` layout, `pyproject.toml`, full type hints).
-- Stack: `typer` (CLI), `pydantic` v2 + `PyYAML` (config & schemas), stdlib `sqlite3` (clean repository layer, no heavy ORM), `pytest` (offline behavior-driven tests).
-- Strict host allowlist filtering, HAR (`.har`) import, SQLite storage, normalized endpoint inventory, collision-safe redaction, deterministic normalization, Role A vs. Role B passive structural JSON diffing, deduplication with review state, and budget-safe export.
-
-### Explicitly Out of Scope (DO NOT BUILD)
-- NO Burp Suite XML parser (HAR-only input for Milestone 1).
-- NO active HTTP client, live request replay, async network scanning, fuzzing, or automated probing.
-- NO Playwright crawler or browser automation yet (reserved for Phase 2).
-- NO exploit/payload generation, evasion logic, or active vulnerability scanning.
-- NO Web Dashboard, frontend, or LLM API SDK integration. Keep core logic cleanly decoupled from CLI so Phase 2 modules (read-only local query wrapper, HAR producers, ranker) can plug in without refactoring Milestone 1.
-
----
-
-## 3. CORE ENGINEERING SPECIFICATIONS
-
-### 3.1 Scope & Domain Allowlist (`config.yaml`)
-Enforce strict host allowlisting during import; immediately drop out-of-scope entries.
-
-```yaml
-scope:
-  allowed_hosts:
-    - "target.com"          # Exact host match ONLY
-    - "*.target.com"        # Subdomains ONLY (must NOT match apex target.com)
-  allow_port_variation: true
-  # Suffix attacks (target.com.evil.com, eviltarget.com) are rejected naturally by anchored regexes
+```
+import:  HAR ─▶ importer (scope filter) ─▶ redactor (Phase A) ─▶ storage + inventory
+diff:    storage ─▶ normalizer (Phase B) ─▶ differ ─▶ dedup ─▶ storage (anomalies)
+export:  storage ─▶ exporter ─▶ report file
 ```
 
-Rules:
-- Parse hostnames strictly (lowercase, strip port only when `allow_port_variation: true`, validate full label boundaries). NEVER use loose substring matching.
-- For `*.target.com`, match strictly `^([a-z0-9-]+\.)+target\.com$` and NEVER match `target.com`, `target.com.evil.com`, or `eviltarget.com`.
-- Do NOT implement a separate `deny_suffix_attacks` boolean or code branch. Suffix-attack rejection MUST be a natural consequence of the anchored hostname matching above.
+Phase A runs **before** persistence, so the database holds only redacted captures.
+Phase B runs at diff time, so normalization rules can change without re-importing.
 
-### 3.2 HTTP Traffic Importer (HAR Only)
-- **HAR (`.har`):** Parse `log.entries[].request` and `log.entries[].response`.
-- Handle missing `content.text`, empty bodies, and `content.encoding == "base64"` vs. plain text cleanly.
-- If an entry has corrupted/invalid base64, log a warning and skip that entry without crashing the import.
-- Preserve HTTP method, URL, status code, headers, response MIME type, and decoded body text cleanly in the parsed capture model.
-- Test exclusively with synthetic fixture files under `tests/fixtures/` (no real captures).
+### 3.1 Scope filtering (`config.yaml`)
+```yaml
+scope:
+  allowed_hosts: ["target.com", "*.target.com"]
+  allow_port_variation: true
+```
+- Hosts are lowercased, the port is stripped only when port variation is allowed,
+  and every label is validated. Substring matching is never used.
+- `target.com` matches only the apex. `*.target.com` compiles to
+  `^([a-z0-9-]+\.)+target\.com$` and matches only subdomains.
+- Suffix attacks such as `target.com.evil.com` and `eviltarget.com` fail because
+  the patterns are anchored. No separate rule exists for them.
+- Out-of-scope entries are dropped at import.
 
-### 3.3 Endpoint Inventory
-Group normalized requests by: HTTP method, host, parameterized path template (e.g., `/api/users/{id}` collapsing numeric IDs, UUIDs, hex IDs), sorted query parameter keys, and response content-type.
+### 3.2 HAR import
+- The importer reads `log.entries[].request` and `log.entries[].response`.
+- It keeps the method, URL, host, path, sorted query keys, status, headers, MIME
+  type and decoded body.
+- It handles a missing `content.text`, an empty body, and base64 or plain text.
+  An entry with corrupted base64 is logged and skipped, and the import continues.
 
-### 3.4 Collision-Safe Redaction & Normalization Pipeline
-Define `redaction.placeholder_order` explicitly in `config.yaml` split into `phase_a_redactor` (steps 1–4) and `phase_b_normalizer` (steps 5–9) so config structure matches module boundaries (#5 -> #6) and prevents regex collisions (especially JWT vs. HEX_ID):
+### 3.3 Endpoint inventory
+Endpoints are grouped by method, host, path template, sorted query keys and
+content type. Numeric, UUID and hex (16 or more characters) path segments
+collapse to `{id}`, so `/api/users/42` becomes `/api/users/{id}`.
+
+## 4. Redaction and normalization
+
+The order of the steps is fixed and validated in config:
 
 ```yaml
 redaction:
   placeholder_order:
-    # Phase A (steps 1-4) — security-critical, runs before diff
-    phase_a_redactor:
-      - sensitive_headers
-      - set_cookie
-      - sensitive_json_keys_pii
-      - jwt
-    # Phase B (steps 5-9) — noise reduction, runs on redacted payloads
-    phase_b_normalizer:
-      - volatile_headers
-      - uuid
-      - iso_timestamp
-      - unix_timestamp
-      - hex_id
+    phase_a_redactor:   [sensitive_headers, set_cookie, sensitive_json_keys_pii, jwt]
+    phase_b_normalizer: [volatile_headers, uuid, iso_timestamp, unix_timestamp, hex_id]
 ```
 
-**Phase A — `redactor` (steps 1–4, runs BEFORE diff/export):**
-1. `sensitive_headers`: Replace values of `Authorization`, `Cookie`, `X-API-Key`, `Proxy-Authorization` with `[REDACTED]`.
-2. `set_cookie`: Do NOT delete the `Set-Cookie` header; replace its value with `[COOKIE]` so cookie presence/absence remains visible as evidence.
-3. `sensitive_json_keys_pii`: Redact values of JSON keys matching `password`, `secret`, `token`, `api_key`, `refresh_token`, `session`, `access_token`, plus email and phone patterns.
-4. `jwt`: 3-part base64url pattern `[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+` -> `[JWT]`.
+### Phase A — redactor (security)
 
-**Phase B — `normalizer` (steps 5–9, runs on redacted payloads):**
-5. `volatile_headers`: Strip `Date`, `ETag`, `Age`, `Expires`, `X-Request-Id`, `X-Correlation-Id`, `CF-Ray`, `Server-Timing`.
-6. `uuid`: Standard UUID v1–v5 -> `[UUID]`.
-7. `iso_timestamp`: ISO-8601 timestamp -> `[ISO_TIMESTAMP]`.
-8. `unix_timestamp`: 10-digit or 13-digit numeric boundaries -> `[UNIX_TS]`.
-9. `hex_id`: Minimum 16 hex characters `\b[a-fA-F0-9]{16,}\b` -> `[HEX_ID]`.
+| Step | Rule |
+|---|---|
+| `sensitive_headers` | `Authorization`, `Cookie`, `X-API-Key`, `Proxy-Authorization`, plus any header whose name contains a sensitive key, become `[REDACTED]` |
+| `set_cookie` | `Set-Cookie` is kept and its value becomes `[COOKIE]`, so cookie presence stays visible |
+| `sensitive_json_keys_pii` | Values under keys matching `password`, `secret`, `token`, `api_key`, `refresh_token`, `session` or `access_token` become `[REDACTED]`. This applies in JSON at any depth, in query strings and in `key=value` text. Emails become `[EMAIL]` and phone numbers become `[PHONE]`, including percent-encoded ones. |
+| `jwt` | Three-part base64url tokens whose header segment starts with `eyJ` become `[JWT]` |
 
-### 3.5 Passive Structural JSON Diffing (Account A vs. Account B)
-Compare matching normalized endpoints across two labeled local capture sets (`--a` vs. `--b`).
-- Never flag an anomaly based solely on HTTP status codes.
-- **Array Rules (anti-pagination noise):** Array length difference alone is NOT an anomaly. Classify as `structural_anomaly` ONLY when:
-  - `(a)` A key exists as an array in one role and is completely absent in the other.
-  - `(b)` Array element key/type schema differs between roles (e.g., Role A has `{id, name, email}`, Role B has `{id}`).
-  - `(c)` One role returns `[]` while the other returns a populated non-empty array.
+Only leaf values are replaced. Keys, nesting, array lengths and nulls are kept,
+so redacted payloads can still be diffed.
 
-### 3.6 Deduplication & Persistent Review State (SQLite)
-- Deterministic signature:
-  `signature_id = sha256(f"{method}:{endpoint_template}:{','.join(sorted(diff_paths))}:{','.join(sorted(anomaly_types))}").hexdigest()[:16]`
-- In SQLite: `signature_id TEXT NOT NULL` and composite `UNIQUE(project_id, signature_id)` (NOT a bare global `UNIQUE` — different projects must be able to share the same signature).
-- On duplicate `signature_id` within the same project: increment `occurrence_count`, update `last_seen_at` via upsert. Do NOT insert a new row.
-- Store `reviewed INTEGER NOT NULL DEFAULT 0` and `reviewed_at TEXT`. Reviewed items are skipped by default in exports and `--unreviewed` listings.
+### Phase B — normalizer (noise)
 
-### 3.7 Classification, Evidence & Priority-Based Budget Truncation
-- Every exported record is classified strictly as `informational_observation` or `structural_anomaly`. NEVER `"confirmed vulnerability"`.
-- Required fields: `signature_id`, `endpoint`, `classification`, `confidence` (`low`|`medium`|`high`), `occurrence_count`, `diff_summary`, `redacted_evidence`, `limitations`.
-- **Valid JSON Always (no mid-string slicing):** When an item exceeds per-item budget (default 1,500 chars) or total report exceeds `--budget`:
-  1. Truncate `redacted_evidence` cleanly, append `... [truncated N chars]`.
-  2. Then truncate `diff_summary`.
-  3. Then truncate `limitations`.
-  4. NEVER truncate `signature_id`, `endpoint`, `classification`, `confidence`, or `occurrence_count`.
+| Step | Rule |
+|---|---|
+| `volatile_headers` | Removes `Date`, `ETag`, `Age`, `Expires`, `X-Request-Id`, `X-Correlation-Id`, `CF-Ray` and `Server-Timing` |
+| `uuid` | UUID v1–v5 become `[UUID]` |
+| `iso_timestamp` | ISO-8601 date-times become `[ISO_TIMESTAMP]`. A time part is required, so plain dates are kept as data. |
+| `unix_timestamp` | 10- or 13-digit numbers on numeric boundaries become `[UNIX_TS]`. This includes JSON integers, which become strings so the body stays valid JSON. |
+| `hex_id` | `\b[a-fA-F0-9]{16,}\b` becomes `[HEX_ID]`, which also covers hex nonces and trace IDs |
 
----
+After these steps, JSON bodies are re-serialized with sorted keys and compact
+separators. Headers and query parameters are sorted. Array order is never changed.
 
-## 4. REQUIRED CLI COMMAND SURFACE
+### Collision safety
+- Fixed ordering keeps one pattern from consuming another's match. For example,
+  JWT redaction runs before hex IDs are normalized, and UUIDs are replaced before
+  hex IDs.
+- Every pattern is bounded so that it never starts or ends inside a larger token.
+- The bare three-part JWT shape would also match `api.target.com` or
+  `report.final.pdf`, so the `eyJ` prefix is required.
+- A phone number needs a `+` or separators, so timestamps and ISO dates are not
+  mistaken for phone numbers.
+
+## 5. Structural diff
+
+The differ matches endpoints across roles by their inventory key and compares
+the first capture for each role.
+
+**Array rules.** A difference in array length alone is never reported. An array
+is a `structural_anomaly` only when:
+- (a) a key is an array in one role and absent in the other;
+- (b) the merged element schema differs, for example A has `{id, name, email}`
+  and B has `{id}`;
+- (c) one role has `[]` and the other has a non-empty array.
+
+Array elements are compared through their merged schema, which is the union of
+keys and types across all elements. They are never compared one by one, so
+optional fields and page boundaries do not create noise.
+
+**Classification and confidence**
+
+| Change | Classification | Confidence |
+|---|---|---|
+| Array rules (a), (b), (c) | structural_anomaly | high |
+| Non-array key present in one role only; type mismatch | structural_anomaly | medium |
+| Status code, header presence, value change, body format, endpoint seen by one role only | informational_observation | low |
+
+A status code difference never makes a finding a `structural_anomaly` on its own.
+Diff summaries list paths and types, never values.
+
+## 6. Deduplication and review state
+
+```
+signature_id = sha256(f"{method}:{endpoint_template}:{','.join(sorted(diff_paths))}:"
+                      f"{','.join(sorted(anomaly_types))}").hexdigest()[:16]
+```
+
+- Values and path IDs are not part of the signature, so the same structural
+  finding seen again collapses onto one row.
+- A repeat increments `occurrence_count` and updates `last_seen_at`. The first
+  evidence and the review state are kept.
+- Evidence is compact JSON containing each role's status, header names and
+  redacted body. It passes a final JWT and email guard.
+
+## 7. Data model (SQLite)
+
+The schema version is tracked with `PRAGMA user_version = 1`, and foreign keys are on.
+
+| Table | Key columns |
+|---|---|
+| `projects` | `name UNIQUE`, `config_path`, `created_at` |
+| `endpoints` | `project_id`, `method`, `host`, `path_template`, `query_keys`, `content_type`, `hit_count`; unique on all six |
+| `captures` | `project_id`, `endpoint_id`, `role_label`, `source_file`, request and response fields (Phase A redacted) |
+| `anomalies` | `signature_id TEXT NOT NULL`, `classification` and `confidence` (CHECK-constrained), `anomaly_types`, `diff_paths`, `diff_summary`, `redacted_evidence`, `limitations`, `occurrence_count INTEGER NOT NULL DEFAULT 1`, `first_seen_at`, `last_seen_at`, `reviewed INTEGER NOT NULL DEFAULT 0`, `reviewed_at TEXT`; `UNIQUE(project_id, signature_id)` |
+
+The uniqueness constraint is composite rather than global, so two projects can
+hold the same signature.
+
+## 8. Export
+
+Each record has exactly these fields: `signature_id`, `endpoint`,
+`classification` (`informational_observation` or `structural_anomaly`),
+`confidence` (`low`, `medium` or `high`), `occurrence_count`, `diff_summary`,
+`redacted_evidence` and `limitations`.
+
+**Budgets.** The per-item budget defaults to 1,500 characters of the record's
+JSON, and the total budget (`--budget`, default 8,000) counts characters of the
+final file. When a budget is exceeded:
+1. `redacted_evidence` is truncated, then `diff_summary`, then `limitations`.
+   Each cut ends with `... [truncated N chars]`, where N is measured against the
+   original text.
+2. `signature_id`, `endpoint`, `classification`, `confidence` and
+   `occurrence_count` are never truncated.
+3. If the report is still too large, whole lowest-priority records are omitted
+   and counted in `omitted`.
+
+**Ordering and output.**
+- Records are ordered structural first, then by confidence, then by occurrence count.
+- Reviewed records are excluded unless `--include-reviewed` is given.
+- Reports contain no timestamps. JSON is generated from objects, so it always parses.
+
+## 9. CLI
 
 ```text
 trafficdiff init <project_name>
 trafficdiff import har <file.har> --project <name> --label <role_label>
 trafficdiff inventory --project <name>
 trafficdiff diff --project <name> --a <label_a> --b <label_b> [--endpoint <template>]
-trafficdiff export --project <name> --format md|json --budget 8000 [--include-reviewed]
+trafficdiff export --project <name> --format md|json --budget 8000 [--include-reviewed] [-o <file>]
 trafficdiff mark-reviewed <signature_id> --project <name>
-trafficdiff list --project <name> --unreviewed
+trafficdiff list --project <name> [--unreviewed]
 ```
 
----
+Global options are `--config/-c` (also `TRAFFICDIFF_CONFIG`; default
+`./config.yaml`), `--verbose` and `--version`. The database path from config is
+resolved from the working directory.
 
-## 5. STRICT MODULE IMPLEMENTATION ORDER
+| Exit code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | Operational error: unknown or duplicate project, unreadable HAR, no captures for a label, unknown signature |
+| `2` | Usage error, or missing or invalid config |
 
-Build modules strictly in this dependency order (do NOT reorder):
-1. `config` — YAML schema, Pydantic validation, strict host allowlist matcher
-2. `importer` — HAR (`.har`) parser with synthetic fixtures (plain text, base64, missing content, corrupted base64)
-3. `storage` — SQLite DDL, init/migrations, repository layer
-4. `inventory` — path parameterization & endpoint grouping
-5. `redactor` — ordered secret/PII/JWT redaction + `Set-Cookie` `[COOKIE]` preservation (Phase A: steps 1–4)
-6. `normalizer` — volatile header stripping & ordered placeholder normalization (Phase B: steps 5–9)
-7. `differ` — Role A vs. Role B structural JSON diff + array rules
-8. `dedup` — deterministic `signature_id` hashing & upsert logic
-9. `exporter` — priority-based budget truncation + MD/JSON writers
-10. `cli` — `typer` CLI wiring all modules
+## 10. Design trade-offs
 
----
+- **Redact before storing, normalize at diff time.** Raw secrets never reach disk,
+  while noise rules stay easy to change. The cost is that original secret values
+  cannot be recovered, by design.
+- **One representative capture per endpoint and role.** This keeps the output
+  deterministic and cheap, but it can miss differences that appear only in later
+  captures.
+- **Schema-level array comparison.** This suppresses pagination noise, but
+  differences in element values are not reported.
+- **Non-array key presence counts as structural (medium).** This is the strongest
+  access-boundary signal, at the cost of some noise from optional fields.
+- **Over-redaction is preferred.** Sensitive keys match by normalized substring,
+  so `client_secret` and `X-Auth-Token` are caught, along with an occasional
+  harmless field.
+- **Budget overflow drops whole records.** Protected metadata is never cut. The
+  number of dropped records is reported instead.
 
-## 6. REQUIRED SYNTHETIC FIXTURES (`tests/fixtures/`)
+## 11. Testing
 
-You MUST include these 11 fixtures by name in your Step 1 blueprint:
-- `har_valid.har` — happy path (plain text JSON response)
-- `har_base64_valid.har` — valid `content.encoding == "base64"` response decoding
-- `har_missing_content_text.har` — missing `content.text` / empty body
-- `har_corrupted_base64.har` — invalid base64 must log warning and skip entry, not crash
-- `scope_target_com.har` — allowed hosts happy path (exact host, subdomain, port variation)
-- `scope_evil_suffix.har` — `target.com.evil.com` + `eviltarget.com` must be rejected
-- `json_array_visibility.json` — A: `[]`, B: 50 items (must flag `structural_anomaly`)
-- `json_array_pagination.json` — A: 10 items, B: 25 items with identical schema (must NOT flag `structural_anomaly`)
-- `json_schema_diff.json` — A: `{id, name, email}`, B: `{id}`
-- `redaction_leak_check.json` — JWT + cookie + email + hex ID in same payload
-- `budget_truncation.json` — evidence greater than 1,500 chars, must truncate cleanly with valid JSON
-
----
-
-## 7. TESTING, GIT & TOKEN-DISCIPLINE RULES
-
-- **Behavior-driven tests (NOT 100% line coverage).** Each module ships with offline `pytest` tests covering:
-  - Happy path
-  - At least 1 edge case (corrupted base64, missing `content.text`, empty arrays, pagination length differences)
-  - At least 1 security-critical case (`target.com.evil.com` & `eviltarget.com` rejection, JWT/cookie redaction leak, truncation keeping valid JSON + required metadata)
-- **Git commit gate:** After finishing a module and verifying `pytest` passes cleanly:
-  `git add -A && git commit -m "feat(<module>): <concise summary>"`
-  Never commit with failing tests.
-- **Token discipline:**
-  - Keep output compact; avoid verbose prose or redundant recaps.
-  - Only read or create the specific fixture files required for the current module.
-  - At the start of each Step 2 turn, run `git log --oneline -n 5` to identify the last completed module instead of scanning unrelated source files.
-
----
-
-## 8. EXECUTION WORKFLOW
-
-### Step 1 — Architecture & Blueprint Only (EXECUTE NOW, THEN STOP)
-Present ONLY the design blueprint:
-1. Exact directory structure (`src/trafficdiff/...`, `tests/fixtures/...`, `pyproject.toml`, keeping existing `SPEC.md` untouched)
-2. Complete `config.yaml` example (explicitly showing `scope.allowed_hosts` and `redaction.placeholder_order` split into `phase_a_redactor` (steps 1–4) and `phase_b_normalizer` (steps 5–9) with the Phase A/B comments)
-3. Complete SQLite DDL schema — MUST include:
-   - `projects`, `captures`, `endpoints`, `anomalies` tables
-   - `anomalies.signature_id TEXT NOT NULL`
-   - `UNIQUE(project_id, signature_id)` composite constraint
-   - `occurrence_count INTEGER NOT NULL DEFAULT 1`
-   - `reviewed INTEGER NOT NULL DEFAULT 0`
-   - `reviewed_at TEXT`
-4. Draft of concise (~20–25 lines) contributor rules capturing: workspace isolation (ignore external repos/skills/MCPs, never delete external files), test command, passive-only HAR rule, 10-module order (`redactor` #5 -> `normalizer` #6), commit gate, `git log --oneline -n 5` check, and "only read fixtures needed for the active module".
-5. Confirmation of the 10-module build order and all 11 synthetic fixture filenames.
-
-STOP immediately after Step 1. Wait for my explicit approval before creating any files or running commands.
-
-### Step 2 — Incremental Build (AFTER APPROVAL ONLY)
-Once I approve Step 1:
-- First scaffold `pyproject.toml` and empty package/test layout (do NOT overwrite `SPEC.md`), then commit `chore: project scaffold`.
-- Then implement ONE module per turn in the exact 1-to-10 order:
-  1. State single responsibility and inputs/outputs (max 4 bullets).
-  2. Implement the module cleanly with type hints.
-  3. Write offline behavior-driven tests in `tests/`.
-  4. Run `pytest` and verify all tests pass.
-  5. Commit with `git add -A && git commit -m "feat(<module>): ..."`.
-  6. STOP and wait for my go-ahead before starting the next module.
+- Tests are offline and behaviour-driven with `pytest`. Each module has
+  happy-path, edge-case and security-critical tests.
+- An end-to-end test scans the SQLite dump and both report formats to confirm
+  that no secret survives.
+- Fixtures in `tests/fixtures/` are synthetic only: `har_valid.har`,
+  `har_base64_valid.har`, `har_missing_content_text.har`,
+  `har_corrupted_base64.har`, `scope_target_com.har`, `scope_evil_suffix.har`,
+  `json_array_visibility.json`, `json_array_pagination.json`,
+  `json_schema_diff.json`, `redaction_leak_check.json` and
+  `budget_truncation.json`.
