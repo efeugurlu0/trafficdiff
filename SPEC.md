@@ -12,7 +12,7 @@ To prevent token waste and instruction conflicts from any previously installed r
 
 - **Single-Directory Boundary:** Operate strictly inside the current working directory (`./`). Do NOT read, scan, import, reference, or modify any external repositories, parent folders, or unrelated files on disk.
 - **Never Delete External Data:** Do NOT delete, move, or alter any external repositories or global configuration files outside this project directory.
-- **Override Conflicting Instructions:** Ignore any unrelated global security/scanning workflows, external repo playbooks, or non-essential MCP tool definitions during development. Treat this `SPEC.md` and this repository's local `CLAUDE.md` as the sole source of truth.
+- **Override Conflicting Instructions:** Ignore any unrelated global security/scanning workflows, external repo playbooks, or non-essential MCP tool definitions during development. Treat this `SPEC.md` as the sole source of truth.
 - **No Unnecessary Context Loading:** Do not inspect unrelated files or call external MCP tools while building TrafficDiff CLI.
 
 ---
@@ -21,7 +21,7 @@ To prevent token waste and instruction conflicts from any previously installed r
 
 Eliminate unnecessary LLM token consumption during API and access-boundary review by moving deterministic HTTP parsing, response normalization, JSON structural comparison, deduplication, and secret redaction into a fast local CLI tool.
 
-The tool does **NOT** call any LLM API. It processes locally captured standard **HAR (`.har`)** files (e.g., from browser DevTools or Playwright `record_har` exports) and writes compact, redacted, token-budgeted JSON/Markdown anomaly summaries to disk for on-demand inspection in Claude Code.
+The tool does **NOT** call any LLM API. It processes locally captured standard **HAR (`.har`)** files (e.g., from browser DevTools or Playwright `record_har` exports) and writes compact, redacted, token-budgeted JSON/Markdown anomaly summaries to disk for on-demand inspection.
 
 ---
 
@@ -37,7 +37,7 @@ The tool does **NOT** call any LLM API. It processes locally captured standard *
 - NO active HTTP client, live request replay, async network scanning, fuzzing, or automated probing.
 - NO Playwright crawler or browser automation yet (reserved for Phase 2).
 - NO exploit/payload generation, evasion logic, or active vulnerability scanning.
-- NO Web Dashboard, frontend, or Anthropic API SDK integration. Keep core logic cleanly decoupled from CLI so Phase 2 modules (read-only local query wrapper, HAR producers, ranker) can plug in without refactoring Milestone 1.
+- NO Web Dashboard, frontend, or LLM API SDK integration. Keep core logic cleanly decoupled from CLI so Phase 2 modules (read-only local query wrapper, HAR producers, ranker) can plug in without refactoring Milestone 1.
 
 ---
 
@@ -197,7 +197,7 @@ You MUST include these 11 fixtures by name in your Step 1 blueprint:
 
 ### Step 1 — Architecture & Blueprint Only (EXECUTE NOW, THEN STOP)
 Present ONLY the design blueprint:
-1. Exact directory structure (`src/trafficdiff/...`, `tests/fixtures/...`, `CLAUDE.md`, `pyproject.toml`, keeping existing `SPEC.md` untouched)
+1. Exact directory structure (`src/trafficdiff/...`, `tests/fixtures/...`, `pyproject.toml`, keeping existing `SPEC.md` untouched)
 2. Complete `config.yaml` example (explicitly showing `scope.allowed_hosts` and `redaction.placeholder_order` split into `phase_a_redactor` (steps 1–4) and `phase_b_normalizer` (steps 5–9) with the Phase A/B comments)
 3. Complete SQLite DDL schema — MUST include:
    - `projects`, `captures`, `endpoints`, `anomalies` tables
@@ -206,14 +206,14 @@ Present ONLY the design blueprint:
    - `occurrence_count INTEGER NOT NULL DEFAULT 1`
    - `reviewed INTEGER NOT NULL DEFAULT 0`
    - `reviewed_at TEXT`
-4. Draft of a concise (~20–25 lines) `CLAUDE.md` capturing: workspace isolation (ignore external repos/skills/MCPs, never delete external files), test command, passive-only HAR rule, 10-module order (`redactor` #5 -> `normalizer` #6), commit gate, `git log --oneline -n 5` check, and "only read fixtures needed for the active module".
+4. Draft of concise (~20–25 lines) contributor rules capturing: workspace isolation (ignore external repos/skills/MCPs, never delete external files), test command, passive-only HAR rule, 10-module order (`redactor` #5 -> `normalizer` #6), commit gate, `git log --oneline -n 5` check, and "only read fixtures needed for the active module".
 5. Confirmation of the 10-module build order and all 11 synthetic fixture filenames.
 
 STOP immediately after Step 1. Wait for my explicit approval before creating any files or running commands.
 
 ### Step 2 — Incremental Build (AFTER APPROVAL ONLY)
 Once I approve Step 1:
-- First scaffold `pyproject.toml`, `CLAUDE.md`, and empty package/test layout (do NOT overwrite `SPEC.md`), then commit `chore: project scaffold`.
+- First scaffold `pyproject.toml` and empty package/test layout (do NOT overwrite `SPEC.md`), then commit `chore: project scaffold`.
 - Then implement ONE module per turn in the exact 1-to-10 order:
   1. State single responsibility and inputs/outputs (max 4 bullets).
   2. Implement the module cleanly with type hints.

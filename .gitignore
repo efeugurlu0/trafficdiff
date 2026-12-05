@@ -8,3 +8,7 @@ dist/
 .pytest_cache/
 .trafficdiff/
 *.db
+
+# local tooling
+CLAUDE.md
+.claude/
