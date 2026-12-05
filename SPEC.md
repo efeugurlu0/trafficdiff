@@ -80,7 +80,8 @@ a JSON array of the same length, item `i` pairs with operation `i`; otherwise ea
 operation record keeps status and headers but no body.
 
 **Noise filtering** (`noise:` in config.yaml, empty by default): `ignore_paths`
-(glob, or regex with `re:`) are skipped at import and in every analysis;
+(glob, or regex with `re:`) are skipped at import (raw path) and in every analysis
+(stored path, where concrete IDs read `{id}`);
 `ignore_json_paths` (`*.requestId`, `meta.timestamp`; a match covers the subtree)
 drop structural diff changes before classification and signatures;
 `ignore_identifiers` are hashed with the project key in memory and removed from
@@ -353,13 +354,25 @@ signature_id = sha256(f"{method}:{endpoint_template}:{','.join(sorted(diff_paths
 
 ## 7. Data model (SQLite)
 
-The schema version is tracked with `PRAGMA user_version = 2`, and foreign keys are on.
+The schema version is tracked with `PRAGMA user_version = 3`, foreign keys are on,
+and every connection sets `PRAGMA secure_delete = ON` (replaced or deleted content
+is zeroed rather than left in free pages).
 Opening a v1 database upgrades it in one transaction: identity columns are added
 when missing, existing rows are backfilled (`endpoint_identity`, `status_class`,
 `concrete_resource_hash` from the stored URL, `review_priority` from the
 classification), the `exchange_identity` view is created and `user_version` is set
 to 2. Any error rolls back to the untouched v1 database; running it again is a no-op.
-A newer version than supported is refused.
+Opening a v2 database (v0.3.0) then upgrades it to 3 the same way: missing resource
+hashes are backfilled from the raw path first, then raw IDs are scrubbed from the
+stored rows (see below). A newer version than supported is refused.
+
+**No raw IDs at rest.** Before a capture is written, ID path segments (numeric,
+UUID, 16+ hex) and ID-valued query parameters become `{id}` in `url` and `path`,
+and in URL-bearing headers (`Referer`, `Location`, `Content-Location`).
+`/api/invoices/987654321` is stored as `/api/invoices/{id}`; inventory, diff and the
+matrix only need the template, and concrete resources stay distinguishable through
+`concrete_resource_hash`, which is computed from the unscrubbed path. Response
+bodies are not rewritten (Phase B normalizes their IDs at diff time).
 
 The identity model (`exchange_identity` view) names each field explicitly:
 `endpoint_identity` (normalized route), `http_method`, `operation_identity`
@@ -407,14 +420,15 @@ final file. When a budget is exceeded:
 - Reviewed records are excluded unless `--include-reviewed` is given.
 - Reports contain no timestamps. JSON is generated from objects, so it always parses.
 
-**Boundary matrix section.** By default the export appends the matrix (Markdown
-table, or `boundary_matrix` in JSON) for `--a/--b`, or for the single role pair
-recorded by `diff`. It may use at most 25% of the total budget, so findings keep
+**Boundary matrix section.** By default the export appends the N-role matrix over
+every role label in the database. The two-role layout (Markdown table, or
+`boundary_matrix` with `role_a`/`role_b` in JSON) is used instead for explicit
+`--a/--b`, or when the project has exactly two roles and `diff` recorded that pair. It may use at most 25% of the total budget, so findings keep
 the rest; rows that do not fit are dropped lowest priority first
 (`role_b_only`, `role_a_only`, `status_diverged`, `same_status_review`,
 `access_diverged`) and counted in the section's `omitted`. `--no-matrix` turns it off.
-`--roles a,b,c|all` appends the N-context matrix instead (endpoint rows, then
-concrete-resource rows, both trimmed lowest Review Priority first).
+`--roles a,b,c|all` restricts the N-role matrix to those contexts. N-role rows are
+endpoint rows, then concrete-resource rows, both trimmed lowest Review Priority first.
 
 **Review signals section.** Also by default (`review_signals` in JSON), for the
 same role pair, capped at 15% of the total budget, so matrix plus signals never
@@ -473,14 +487,18 @@ resolved from the working directory.
   is never reversible and never stored raw.
 - **Overlap is plain set intersection.** Identifiers both roles legitimately see
   (a shared tenant ID) match too; the signal points at places to look, nothing more.
-- **Concrete resource hashes keep the stored URL.** The hash is the comparison and
-  reporting key, so reports never show concrete IDs; the Phase A-redacted URL and
-  path columns are kept as in v0.2 (numeric IDs are not secrets under Phase A)
-  because diff, inventory and evidence read them.
+- **Concrete IDs are traded for a keyed hash.** Stored URLs and paths hold `{id}`,
+  so the original concrete path cannot be read back from the database; only the
+  per-project HMAC tells resources apart. IDs inside response bodies are kept, as
+  body structure is the diff input.
 - **Unpaired GraphQL batch responses get no body.** Guessing which response item
   belongs to which operation would create false structural differences.
-- **Same site is approximated by the last two DNS labels** for reflected-origin
-  CORS checks (no public suffix list, to stay offline and dependency-free).
+- **Same site is a lightweight built-in heuristic, not a full Public Suffix List**
+  (offline, dependency-free). The registrable domain is the last two DNS labels, or
+  three under a built-in list of common two-label public suffixes (`co.uk`,
+  `org.uk`, `ac.uk`, `com.tr`, `org.tr`, `gov.tr`, `edu.tr`, `com.au`, `co.jp`,
+  `com.br`, `co.in`, `co.nz`, `co.za`, ...), so `attacker.co.uk` and
+  `victim.co.uk` are cross-site. Suffixes outside the list fall back to two labels.
 - **Budget overflow drops whole records.** Protected metadata is never cut. The
   number of dropped records is reported instead.
 

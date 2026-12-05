@@ -160,7 +160,9 @@ items: `cors_wildcard_with_credentials`, `cors_null_origin_with_credentials`,
 `cache_public_on_authenticated_response`, `cache_missing_private_no_store`,
 `jwt_alg_none`, `jwt_claim_set_divergence`, `jwt_header_divergence`. JWT data is
 structural only: header `alg`, whether a `kid` exists, and claim key *names*,
-taken in memory before redaction.
+taken in memory before redaction. A reflected Origin counts as cross-site when its registrable
+domain differs (a built-in list of two-label suffixes such as `co.uk` and `com.tr`
+keeps `attacker.co.uk` and `victim.co.uk` apart; not a full Public Suffix List).
 
 `matrix` prints an Authorization Boundary Matrix:
 
@@ -174,8 +176,10 @@ taken in memory before redaction.
 
 Observations are `same_status_review`, `access_diverged` (2xx vs 401/403/404),
 `status_diverged`, `role_a_only` and `role_b_only`. They are context for manual
-review, not findings. `export` appends a compact copy by default, capped at a
-quarter of the budget so findings are never starved.
+review, not findings. `export` appends a compact matrix by default, capped at a
+quarter of the budget so findings are never starved: the N-role matrix over every
+role in the database, or this two-role layout for `--a/--b` (or a two-role project
+whose pair `diff` recorded).
 
 GraphQL POSTs (path containing `/graphql`, or a JSON body with a GraphQL
 `query`) are keyed per operation: `operationName`, else the first named
@@ -241,6 +245,10 @@ A finding for the `json_schema_diff.json` scenario (Role A's users carry
   multipart, base64, JWTs, GraphQL batches and Burp XML are searched for in the
   SQLite file and its `-wal`/`-shm` files (WAL mode), Markdown/JSON reports,
   CLI output, DEBUG logs, failure/crash tracebacks and temporary files: zero hits.
+- **No raw IDs at rest.** Concrete path and query IDs are stored as `{id}`
+  (`/api/invoices/987654321` → `/api/invoices/{id}`, also in `Referer`/`Location`);
+  resources stay distinguishable through a per-project keyed hash. Opening an
+  older database scrubs it in one transaction, and SQLite runs with `secure_delete`.
 - **Request bodies are never stored.** They are redacted in memory; only their
   key paths (for the mass-assignment signal) and a GraphQL operation name,
   derived after redaction, are persisted. Identifier values for the overlap

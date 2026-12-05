@@ -34,7 +34,7 @@ export:
 
 storage:
   db_path: .trafficdiff/trafficdiff.db
-  # schema versioned via PRAGMA user_version = 2 (v1 databases upgrade on open)
+  # schema versioned via PRAGMA user_version = 3 (older databases upgrade on open)
 
 signals:
   # Optional literal canary strings planted in Role A data (min 4 chars); only keyed hashes are stored
