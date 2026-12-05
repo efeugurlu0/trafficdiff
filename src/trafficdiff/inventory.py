@@ -16,15 +16,12 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
+from trafficdiff.identity import ID_PLACEHOLDER, template_path  # re-exported; moved to identity
 from trafficdiff.storage import CaptureRow, Repository
 
-ID_PLACEHOLDER = "{id}"
 GRAPHQL_ANONYMOUS = "<anonymous>"
 GRAPHQL_SEPARATOR = "::"
 
-_NUMERIC = re.compile(r"^\d+$")
-_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
-_HEX = re.compile(r"^[0-9a-f]{16,}$", re.I)
 
 
 class ExchangeLike(Protocol):
@@ -55,18 +52,6 @@ class EndpointKey:
 class EndpointSummary:
     key: EndpointKey
     hit_count: int
-
-
-def _is_id(segment: str) -> bool:
-    return bool(_NUMERIC.match(segment) or _UUID.match(segment) or _HEX.match(segment))
-
-
-def template_path(path: str) -> str:
-    """Collapse numeric, UUID and hex (16+) ID segments into `{id}`."""
-    segments = [s for s in path.split("/") if s]
-    if not segments:
-        return "/"
-    return "/" + "/".join(ID_PLACEHOLDER if _is_id(s) else s for s in segments)
 
 
 def normalize_content_type(mime: str) -> str:

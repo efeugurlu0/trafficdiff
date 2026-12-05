@@ -1,4 +1,15 @@
-"""Module 3 — storage: SQLite DDL, user_version migrations, repository layer (stdlib sqlite3)."""
+"""Module 3 — storage: SQLite DDL, user_version migrations, repository layer (stdlib sqlite3).
+
+Schema history (`PRAGMA user_version`):
+- v1: projects, endpoints, captures, anomalies (+ additive Phase 2A columns and
+  tables, created idempotently on connect).
+- v2: explicit identity model (see `identity.py`): captures gain
+  `endpoint_identity`, `concrete_resource_hash`, `status_class` and
+  `jwt_metadata`; anomalies gain `review_priority`; the `exchange_identity`
+  view names every identity field. `migrate()` upgrades v1 -> v2 in one
+  transaction (backfilling existing rows), so a failure leaves the database
+  untouched at v1, and running it again is a no-op.
+"""
 
 from __future__ import annotations
 
@@ -9,8 +20,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
-SCHEMA_VERSION = 1
+from trafficdiff.identity import IdentityRecord, concrete_resource_hash, status_class, template_path
+
+SCHEMA_VERSION = 2
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -107,6 +122,33 @@ CREATE TABLE IF NOT EXISTS project_keys (
 CREATE INDEX IF NOT EXISTS idx_sightings_hash ON identifier_sightings(project_id, id_hash);
 """
 
+# v2: identity model columns (nullable / defaulted, so old rows stay valid before backfill)
+_V2_COLUMNS = (
+    ("captures", "endpoint_identity", "TEXT"),
+    ("captures", "concrete_resource_hash", "TEXT"),
+    ("captures", "status_class", "TEXT"),
+    ("captures", "jwt_metadata", "TEXT NOT NULL DEFAULT '[]'"),
+    ("anomalies", "review_priority", "TEXT"),
+)
+_V2_OBJECTS = (
+    "CREATE INDEX IF NOT EXISTS idx_captures_resource ON captures(project_id, concrete_resource_hash)",
+    """
+    CREATE VIEW IF NOT EXISTS exchange_identity AS
+    SELECT c.id                     AS capture_id,
+           c.project_id             AS project_id,
+           c.endpoint_identity      AS endpoint_identity,
+           c.method                 AS http_method,
+           c.graphql_operation      AS operation_identity,
+           c.concrete_resource_hash AS concrete_resource_hash,
+           c.role_label             AS auth_context,
+           c.response_body          AS response_structure,
+           c.status_code            AS authorization_outcome,
+           c.status_class           AS status_class
+    FROM captures c
+    """,
+)
+REVIEW_PRIORITIES = ("R0", "R1", "R2", "R3")
+
 Header = tuple[str, str]
 
 
@@ -142,6 +184,11 @@ class CaptureIn:
     response_body: str | None
     graphql_operation: str | None = field(default=None, kw_only=True)
     request_key_paths: tuple[str, ...] = field(default=(), kw_only=True)
+    # v2 identity model; computed by storage when not given
+    endpoint_identity: str | None = field(default=None, kw_only=True)
+    concrete_resource_hash: str | None = field(default=None, kw_only=True)
+    # structural JWT metadata only (alg, kid presence, claim key names); never token values
+    jwt_metadata: tuple[dict[str, Any], ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +197,10 @@ class CaptureRow(CaptureIn):
     project_id: int
     endpoint_id: int | None
     imported_at: str
+
+    @property
+    def status_class(self) -> str:
+        return status_class(self.status_code)
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +244,7 @@ class AnomalyIn:
     redacted_evidence: str
     limitations: str
     endpoint_id: int | None = None
+    review_priority: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +269,7 @@ class AnomalyRow:
     last_seen_at: str
     reviewed: bool
     reviewed_at: str | None
+    review_priority: str | None = None
 
 
 def connect(db_path: str | Path) -> sqlite3.Connection:
@@ -240,9 +293,80 @@ def migrate(conn: sqlite3.Connection) -> None:
     if version > SCHEMA_VERSION:
         raise StorageError(f"database schema v{version} is newer than supported v{SCHEMA_VERSION}")
     if version == 0:
-        conn.executescript(_SCHEMA_V1 + f"PRAGMA user_version = {SCHEMA_VERSION};")
+        conn.executescript(_SCHEMA_V1 + "PRAGMA user_version = 1;")
         conn.execute("PRAGMA foreign_keys = ON;")  # executescript commits; keep FKs explicit
+        version = 1
     _ensure_extensions(conn)
+    if version < 2:
+        migrate_v1_to_v2(conn)
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _key_in_tx(conn: sqlite3.Connection, project_id: int) -> bytes:
+    """Per-project HMAC key without committing (used inside the migration transaction)."""
+    row = conn.execute("SELECT hmac_key FROM project_keys WHERE project_id = ?", (project_id,)).fetchone()
+    if row is not None:
+        return bytes(row[0])
+    key = secrets.token_bytes(32)
+    conn.execute("INSERT INTO project_keys (project_id, hmac_key) VALUES (?, ?)", (project_id, key))
+    return key
+
+
+def legacy_priority(classification: str) -> str:
+    """Review priority for a v1 finding whose individual changes are no longer known."""
+    return "R1" if classification == "structural_anomaly" else "R3"
+
+
+def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+    """Upgrade user_version 1 -> 2 atomically: add identity columns, backfill, create the view.
+
+    Idempotent (columns are only added when missing, backfill only touches NULLs)
+    and all-or-nothing: any error rolls back to the untouched v1 database.
+    """
+    previous = conn.isolation_level
+    conn.isolation_level = None  # explicit transaction control (DDL included)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for table, column, ddl in _V2_COLUMNS:
+                if column not in _columns(conn, table):
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            _backfill_v2(conn)
+            for stmt in _V2_OBJECTS:
+                conn.execute(stmt)
+            conn.execute("PRAGMA user_version = 2")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+    except sqlite3.Error as exc:
+        raise StorageError(f"schema migration v1 -> v2 failed ({type(exc).__name__}); database left at v1") from None
+    finally:
+        conn.isolation_level = previous
+        conn.execute("PRAGMA foreign_keys = ON;")
+
+
+def _backfill_v2(conn: sqlite3.Connection) -> None:
+    rows = conn.execute(
+        "SELECT id, project_id, host, path, url, status_code, graphql_operation FROM captures "
+        "WHERE endpoint_identity IS NULL OR concrete_resource_hash IS NULL OR status_class IS NULL"
+    ).fetchall()
+    keys: dict[int, bytes] = {}
+    for cid, pid, host, path, url, status, op in rows:
+        if pid not in keys:
+            keys[pid] = _key_in_tx(conn, pid)
+        conn.execute(
+            "UPDATE captures SET endpoint_identity = COALESCE(endpoint_identity, ?), "
+            "concrete_resource_hash = COALESCE(concrete_resource_hash, ?), "
+            "status_class = COALESCE(status_class, ?) WHERE id = ?",
+            (template_path(path), concrete_resource_hash(keys[pid], host, path, url, op),
+             status_class(status), cid),
+        )
+    for aid, cls in conn.execute("SELECT id, classification FROM anomalies WHERE review_priority IS NULL").fetchall():
+        conn.execute("UPDATE anomalies SET review_priority = ? WHERE id = ?", (legacy_priority(cls), aid))
 
 
 def _ensure_extensions(conn: sqlite3.Connection) -> None:
@@ -275,6 +399,9 @@ def _capture(row: sqlite3.Row) -> CaptureRow:
         imported_at=row["imported_at"],
         graphql_operation=row["graphql_operation"],
         request_key_paths=tuple(json.loads(row["request_key_paths"] or "[]")),
+        endpoint_identity=row["endpoint_identity"],
+        concrete_resource_hash=row["concrete_resource_hash"],
+        jwt_metadata=tuple(json.loads(row["jwt_metadata"] or "[]")),
     )
 
 
@@ -315,6 +442,7 @@ def _anomaly(row: sqlite3.Row) -> AnomalyRow:
         last_seen_at=row["last_seen_at"],
         reviewed=bool(row["reviewed"]),
         reviewed_at=row["reviewed_at"],
+        review_priority=row["review_priority"],
     )
 
 
@@ -383,14 +511,17 @@ class Repository:
     def add_capture(
         self, project_id: int, cap: CaptureIn, endpoint_id: int | None = None, now: str | None = None
     ) -> int:
+        resource = cap.concrete_resource_hash or concrete_resource_hash(
+            self.identifier_key(project_id), cap.host, cap.path, cap.url, cap.graphql_operation)
         with self.conn:
             cur = self.conn.execute(
                 """
                 INSERT INTO captures (project_id, endpoint_id, role_label, source_file, method, url,
                                       host, path, query_keys, status_code, request_headers,
                                       response_headers, response_mime, response_body, imported_at,
-                                      graphql_operation, request_key_paths)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      graphql_operation, request_key_paths, endpoint_identity,
+                                      concrete_resource_hash, status_class, jwt_metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project_id, endpoint_id, cap.role_label, cap.source_file, cap.method, cap.url,
@@ -399,6 +530,8 @@ class Repository:
                     json.dumps([list(h) for h in cap.response_headers]),
                     cap.response_mime, cap.response_body, now or utc_now(),
                     cap.graphql_operation, json.dumps(list(cap.request_key_paths)),
+                    cap.endpoint_identity or template_path(cap.path), resource,
+                    status_class(cap.status_code), json.dumps(list(cap.jwt_metadata), sort_keys=True),
                 ),
             )
         return int(cur.lastrowid or 0)
@@ -406,6 +539,21 @@ class Repository:
     def assign_endpoint(self, capture_id: int, endpoint_id: int) -> None:
         with self.conn:
             self.conn.execute("UPDATE captures SET endpoint_id = ? WHERE id = ?", (endpoint_id, capture_id))
+
+    def list_roles(self, project_id: int) -> list[str]:
+        """Every auth context (role label) with captures, sorted."""
+        rows = self.conn.execute(
+            "SELECT DISTINCT role_label FROM captures WHERE project_id = ? ORDER BY role_label", (project_id,)
+        ).fetchall()
+        return [r[0] for r in rows]
+
+    def list_identities(self, project_id: int) -> list[IdentityRecord]:
+        rows = self.conn.execute(
+            "SELECT * FROM exchange_identity WHERE project_id = ? ORDER BY capture_id", (project_id,)
+        ).fetchall()
+        return [IdentityRecord(r["endpoint_identity"], r["http_method"], r["operation_identity"],
+                               r["concrete_resource_hash"], r["auth_context"], r["response_structure"],
+                               r["authorization_outcome"]) for r in rows]
 
     def list_captures(self, project_id: int, role_label: str | None = None) -> list[CaptureRow]:
         sql, args = "SELECT * FROM captures WHERE project_id = ?", [project_id]
@@ -454,26 +602,34 @@ class Repository:
 
     # --- anomalies --------------------------------------------------------
     def upsert_anomaly(self, project_id: int, a: AnomalyIn, now: str | None = None) -> AnomalyRow:
-        """Insert, or on duplicate (project_id, signature_id) bump occurrence_count + last_seen_at."""
+        """Insert, or on duplicate (project_id, signature_id) bump occurrence_count + last_seen_at.
+
+        `review_priority` is deterministic for a signature, so a repeat refreshes it
+        (picks up config changes such as the sensitive field list).
+        """
         ts = now or utc_now()
+        priority = a.review_priority or legacy_priority(a.classification)
+        if priority not in REVIEW_PRIORITIES:
+            raise StorageError(f"invalid review priority {priority!r}")
         with self.conn:
             row = self.conn.execute(
                 """
                 INSERT INTO anomalies (project_id, signature_id, endpoint_id, method, endpoint_template,
                                        role_a, role_b, classification, confidence, anomaly_types,
                                        diff_paths, diff_summary, redacted_evidence, limitations,
-                                       occurrence_count, first_seen_at, last_seen_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                                       occurrence_count, first_seen_at, last_seen_at, review_priority)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 ON CONFLICT(project_id, signature_id) DO UPDATE SET
                   occurrence_count = occurrence_count + 1,
-                  last_seen_at = excluded.last_seen_at
+                  last_seen_at = excluded.last_seen_at,
+                  review_priority = excluded.review_priority
                 RETURNING *
                 """,
                 (
                     project_id, a.signature_id, a.endpoint_id, a.method, a.endpoint_template,
                     a.role_a, a.role_b, a.classification, a.confidence,
                     json.dumps(sorted(a.anomaly_types)), json.dumps(sorted(a.diff_paths)),
-                    a.diff_summary, a.redacted_evidence, a.limitations, ts, ts,
+                    a.diff_summary, a.redacted_evidence, a.limitations, ts, ts, priority,
                 ),
             ).fetchone()
         return _anomaly(row)

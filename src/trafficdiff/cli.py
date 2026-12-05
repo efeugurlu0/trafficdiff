@@ -32,6 +32,7 @@ from trafficdiff.config import AppConfig, ConfigError, HostMatcher, load_config
 from trafficdiff.dedup import build_evidence, record_diffs
 from trafficdiff.differ import diff_roles
 from trafficdiff.exporter import ExportError, export_report, write_report
+from trafficdiff.identity import concrete_resource_hash, graphql_variables
 from trafficdiff.importer import FORMATS, CapturedExchange, CaptureImportError, import_capture
 from trafficdiff.inventory import EndpointKey, endpoint_key, graphql_operation
 from trafficdiff.matrix import BoundaryMatrix, build_matrix, render_matrix_json, render_matrix_md, summarize
@@ -176,7 +177,7 @@ def import_cmd(
                 # identifier values are hashed in memory before redaction; raw values never persist
                 ids = hashed_sightings(id_key, extract_identifiers(
                     raw.response_body, markers, redactor.is_sensitive_key))
-                ex = _annotate(redactor.redact_exchange(raw))  # Phase A before persistence
+                ex = _annotate(redactor.redact_exchange(raw), id_key)  # Phase A before persistence
                 k = endpoint_key(ex)
                 eid = repo.upsert_endpoint(pid, k.method, k.host, k.path_template, k.query_keys, k.content_type)
                 endpoints.add(eid)
@@ -189,12 +190,15 @@ def import_cmd(
             )
 
 
-def _annotate(ex: CapturedExchange) -> CapturedExchange:
+def _annotate(ex: CapturedExchange, id_key: bytes) -> CapturedExchange:
     """Derive value-free request features from the Phase A-redacted request body."""
     keys = body_key_paths(ex.request_body, ex.request_mime) if ex.method.upper() in WRITE_METHODS else ()
+    op = graphql_operation(ex.method, ex.path, ex.request_body)
+    variables = graphql_variables(ex.request_body) if op else None
     return ex.model_copy(update={
-        "graphql_operation": graphql_operation(ex.method, ex.path, ex.request_body),
+        "graphql_operation": op,
         "request_key_paths": keys,
+        "concrete_resource_hash": concrete_resource_hash(id_key, ex.host, ex.path, ex.url, op, variables),
     })
 
 
@@ -205,6 +209,7 @@ def _capture_in(ex: CapturedExchange, label: str, source: str) -> CaptureIn:
         request_headers=ex.request_headers, response_headers=ex.response_headers,
         response_mime=ex.response_mime, response_body=ex.response_body,
         graphql_operation=ex.graphql_operation, request_key_paths=ex.request_key_paths,
+        concrete_resource_hash=ex.concrete_resource_hash, jwt_metadata=ex.jwt_metadata,
     )
 
 
@@ -214,7 +219,8 @@ def _exchange(row: CaptureRow) -> CapturedExchange:
         status_code=row.status_code, request_headers=row.request_headers,
         response_headers=row.response_headers, response_mime=row.response_mime,
         response_body=row.response_body, graphql_operation=row.graphql_operation,
-        request_key_paths=row.request_key_paths,
+        request_key_paths=row.request_key_paths, concrete_resource_hash=row.concrete_resource_hash,
+        jwt_metadata=row.jwt_metadata,
     )
 
 

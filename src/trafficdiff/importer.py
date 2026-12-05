@@ -60,6 +60,9 @@ class CapturedExchange(BaseModel):
     # Derived after Phase A redaction (cli): structural, value-free.
     graphql_operation: str | None = None
     request_key_paths: tuple[str, ...] = ()
+    # v2 identity model (cli / storage): keyed resource hash and value-free JWT structure
+    concrete_resource_hash: str | None = None
+    jwt_metadata: tuple[dict[str, Any], ...] = ()
 
 
 class ImportResult(BaseModel):
