@@ -1,0 +1,295 @@
+{
+  "_comment": "Synthetic. 10 vs 25 items, identical schema: must NOT flag structural_anomaly.",
+  "a": {
+    "items": [
+      {
+        "id": 1,
+        "name": "Item 1",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 2,
+        "name": "Item 2",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 3,
+        "name": "Item 3",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 4,
+        "name": "Item 4",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 5,
+        "name": "Item 5",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 6,
+        "name": "Item 6",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 7,
+        "name": "Item 7",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 8,
+        "name": "Item 8",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 9,
+        "name": "Item 9",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 10,
+        "name": "Item 10",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      }
+    ],
+    "page": 1,
+    "total": 10
+  },
+  "b": {
+    "items": [
+      {
+        "id": 100,
+        "name": "Item 100",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 101,
+        "name": "Item 101",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 102,
+        "name": "Item 102",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 103,
+        "name": "Item 103",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 104,
+        "name": "Item 104",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 105,
+        "name": "Item 105",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 106,
+        "name": "Item 106",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 107,
+        "name": "Item 107",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 108,
+        "name": "Item 108",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 109,
+        "name": "Item 109",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 110,
+        "name": "Item 110",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 111,
+        "name": "Item 111",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 112,
+        "name": "Item 112",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 113,
+        "name": "Item 113",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 114,
+        "name": "Item 114",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 115,
+        "name": "Item 115",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 116,
+        "name": "Item 116",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 117,
+        "name": "Item 117",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 118,
+        "name": "Item 118",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 119,
+        "name": "Item 119",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 120,
+        "name": "Item 120",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 121,
+        "name": "Item 121",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 122,
+        "name": "Item 122",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 123,
+        "name": "Item 123",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      },
+      {
+        "id": 124,
+        "name": "Item 124",
+        "owner": "[EMAIL]",
+        "tags": [
+          "synthetic"
+        ]
+      }
+    ],
+    "page": 2,
+    "total": 25
+  }
+}

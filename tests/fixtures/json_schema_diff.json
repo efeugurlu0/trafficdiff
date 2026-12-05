@@ -1,0 +1,27 @@
+{
+  "_comment": "Synthetic. A elements {id,name,email}, B elements {id}: must flag structural_anomaly (rule b).",
+  "a": {
+    "users": [
+      {
+        "id": 1,
+        "name": "User One",
+        "email": "[EMAIL]"
+      },
+      {
+        "id": 2,
+        "name": "User Two",
+        "email": "[EMAIL]"
+      }
+    ]
+  },
+  "b": {
+    "users": [
+      {
+        "id": 1
+      },
+      {
+        "id": 2
+      }
+    ]
+  }
+}
