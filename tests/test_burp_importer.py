@@ -42,7 +42,8 @@ def _item(url: str, req: bytes, resp: bytes | None, b64: bool = True, method: st
 
 def _xml(tmp_path: Path, *items: str, name: str = "x.xml") -> Path:
     p = tmp_path / name
-    p.write_text('<?xml version="1.0"?>\n<items burpVersion="t">' + "".join(items) + "</items>\n", encoding="utf-8")
+    # bytes, not write_text: Windows text mode would turn \r\n into \r\r\n
+    p.write_bytes(('<?xml version="1.0"?>\n<items burpVersion="t">' + "".join(items) + "</items>\n").encode("utf-8"))
     return p
 
 
@@ -160,6 +161,26 @@ def test_entity_text_inside_payload_is_data_not_dtd(tmp_path: Path, matcher: Hos
 
 
 # --- detection ------------------------------------------------------------------------------
+
+PLAIN_ITEM = (
+    "<item><url>https://api.target.com/p</url><method>POST</method>"
+    '<request base64="false"><![CDATA[POST /p HTTP/1.1{nl}Content-Type: application/json{nl}{nl}{{"a":1}}]]></request>'
+    '<response base64="false"><![CDATA[HTTP/1.1 200 OK{nl}Content-Type: application/json{nl}{nl}{{"ok":true}}]]></response>'
+    "</item>"
+)
+
+
+@pytest.mark.parametrize("nl", ["\r\n", "\n", "\r\r\n"], ids=["crlf", "lf", "double-cr"])
+def test_plain_payload_line_endings(tmp_path: Path, matcher: HostMatcher, nl: str) -> None:
+    """CRLF, LF and Windows double-translated CRLF files all split headers/body the same way."""
+    doc = f'<?xml version="1.0"?>{nl}<items>{nl}{PLAIN_ITEM.format(nl=nl)}{nl}</items>{nl}'
+    p = tmp_path / "plain.xml"
+    p.write_bytes(doc.encode("utf-8"))
+    (ex,) = import_burp_xml(p, matcher).exchanges
+    assert ex.request_body == '{"a":1}' and ex.request_mime == "application/json"
+    assert ex.response_body == '{"ok":true}' and ex.response_mime == "application/json"
+    assert ex.request_headers == (("Content-Type", "application/json"),)
+
 
 def test_detect_format(tmp_path: Path, fixtures_dir: Path) -> None:
     assert detect_format(fixtures_dir / "har_valid.har") == "har"

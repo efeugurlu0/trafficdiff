@@ -449,6 +449,18 @@ def _parse_burp_item(item: ET.Element, matcher: HostMatcher) -> CapturedExchange
     )
 
 
+def _repair_line_endings(text: str) -> str:
+    """Undo Windows text-mode double translation of CRLF.
+
+    The file is read as bytes, so Python never translates newlines here. XML
+    end-of-line handling then turns CRLF and lone CR into LF, which
+    `_split_http` handles. A file saved through a text-mode writer on Windows
+    can hold `\r\r\n` instead of `\r\n`; XML would read that as two line
+    breaks and split plain (base64="false") HTTP messages at the first header.
+    """
+    return text.replace("\r\r\n", "\r\n")
+
+
 def import_burp_xml(path: str | Path, matcher: HostMatcher) -> ImportResult:
     """Parse a Burp Suite "Save items" XML export (base64 or plain payloads).
 
@@ -458,7 +470,7 @@ def import_burp_xml(path: str | Path, matcher: HostMatcher) -> ImportResult:
     """
     p = Path(path)
     try:
-        text = strip_prolog(_decode_xml_bytes(p.read_bytes()))
+        text = strip_prolog(_repair_line_endings(_decode_xml_bytes(p.read_bytes())))
         root = ET.fromstring(text)
     except BurpImportError as exc:
         raise BurpImportError(f"cannot read Burp XML {p}: {exc}") from exc
