@@ -14,6 +14,11 @@ SPEC 3.7:
 
 Output is deterministic: no timestamps, stable record order (structural first,
 then confidence, then occurrence_count desc, then signature_id).
+
+Optional Authorization Boundary Matrix section (supporting observations, never
+findings): it may use at most `MATRIX_BUDGET_SHARE` of the total budget, so
+findings always keep the rest. Rows that do not fit are dropped lowest
+observation priority first and counted in the section's `omitted`.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from trafficdiff.matrix import BoundaryMatrix, keep_rows, render_matrix_md
 from trafficdiff.redactor import EMAIL, EMAIL_RE, JWT, JWT_RE
 from trafficdiff.storage import AnomalyRow
 
@@ -40,6 +46,7 @@ TRUNCATION_ORDER = ("redacted_evidence", "diff_summary", "limitations")
 PROTECTED = frozenset(FIELDS) - frozenset(TRUNCATION_ORDER)
 DEFAULT_BUDGET = 8000
 DEFAULT_PER_ITEM_BUDGET = 1500
+MATRIX_BUDGET_SHARE = 0.25
 
 
 class ExportError(ValueError):
@@ -162,11 +169,16 @@ def fit_report(records: list[Record], budget: int, per_item_budget: int, render:
 
 # --- writers -------------------------------------------------------------------------
 
-def render_json(project: str, records: list[Record], omitted: int, endpoint_count: int | None) -> str:
+def render_json(
+    project: str, records: list[Record], omitted: int, endpoint_count: int | None,
+    matrix: BoundaryMatrix | None = None,
+) -> str:
     doc: dict[str, Any] = {"project": project, "count": len(records), "omitted": omitted}
     if endpoint_count is not None:
         doc["endpoint_count"] = endpoint_count
     doc["items"] = [{k: r[k] for k in FIELDS} for r in records]
+    if matrix is not None:
+        doc["boundary_matrix"] = matrix.to_dict()
     return json.dumps(doc, ensure_ascii=False, indent=1) + "\n"
 
 
@@ -175,7 +187,10 @@ def _fence(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
-def render_md(project: str, records: list[Record], omitted: int, endpoint_count: int | None) -> str:
+def render_md(
+    project: str, records: list[Record], omitted: int, endpoint_count: int | None,
+    matrix: BoundaryMatrix | None = None,
+) -> str:
     lines = [f"# TrafficDiff report: {project}", ""]
     meta = f"{len(records)} findings"
     if endpoint_count is not None:
@@ -201,6 +216,8 @@ def render_md(project: str, records: list[Record], omitted: int, endpoint_count:
             fence,
             "",
         ]
+    if matrix is not None:
+        lines.append(render_matrix_md(matrix, heading="##"))
     return "\n".join(lines)
 
 
@@ -212,17 +229,39 @@ def export_report(
     per_item_budget: int = DEFAULT_PER_ITEM_BUDGET,
     include_reviewed: bool = False,
     endpoint_count: int | None = None,
+    matrix: BoundaryMatrix | None = None,
 ) -> str:
     if budget <= 0 or per_item_budget <= 0:
         raise ExportError("budgets must be positive")
     if fmt not in ("md", "json"):
         raise ExportError(f"unknown format {fmt!r}")
     base = render_json if fmt == "json" else render_md
+    if matrix is not None:
+        matrix = fit_matrix(
+            matrix, int(budget * MATRIX_BUDGET_SHARE),
+            lambda m: len(base(project, [], 0, endpoint_count, m)) - len(base(project, [], 0, endpoint_count)),
+        )
 
     def render(recs: list[Record], omitted: int) -> str:
-        return base(project, recs, omitted, endpoint_count)
+        return base(project, recs, omitted, endpoint_count, matrix)
 
     return fit_report(build_records(rows, include_reviewed), budget, min(per_item_budget, budget), render)
+
+
+def fit_matrix(
+    matrix: BoundaryMatrix, cap: int, size: Callable[[BoundaryMatrix], int]
+) -> BoundaryMatrix | None:
+    """Largest row prefix (by observation priority) whose section fits `cap` chars; None if none fits."""
+    lo, hi = 0, len(matrix.rows)
+    if size(keep_rows(matrix, 0)) > cap:
+        return None
+    while lo < hi:  # section size grows with rows kept: binary search the largest fit
+        mid = (lo + hi + 1) // 2
+        if size(keep_rows(matrix, mid)) <= cap:
+            lo = mid
+        else:
+            hi = mid - 1
+    return keep_rows(matrix, lo)
 
 
 def write_report(text: str, path: str | Path) -> Path:

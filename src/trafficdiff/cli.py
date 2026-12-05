@@ -4,7 +4,9 @@ Pipelines:
   import:  importer (pure) -> redactor (Phase A) -> storage + inventory endpoints
            (no raw secret is ever written to SQLite)
   diff:    storage -> normalizer (Phase B) -> differ -> dedup (evidence + upsert)
-  export:  storage -> exporter (budgeted md/json) -> file on disk
+  matrix:  storage -> normalizer (Phase B) -> Authorization Boundary Matrix
+           (neutral status observations per endpoint, never findings)
+  export:  storage -> exporter (budgeted md/json + compact matrix) -> file on disk
 
 Exit codes: 0 ok, 1 operational error (unknown project, bad HAR, nothing to
 diff, unknown signature), 2 usage or invalid config.
@@ -29,9 +31,10 @@ from trafficdiff.differ import diff_roles
 from trafficdiff.exporter import ExportError, export_report, write_report
 from trafficdiff.importer import CapturedExchange, HarImportError, import_har
 from trafficdiff.inventory import EndpointKey, endpoint_key
+from trafficdiff.matrix import BoundaryMatrix, build_matrix, render_matrix_json, render_matrix_md, summarize
 from trafficdiff.normalizer import Normalizer
 from trafficdiff.redactor import Redactor
-from trafficdiff.storage import CaptureIn, CaptureRow, Repository, StorageError, connect
+from trafficdiff.storage import AnomalyRow, CaptureIn, CaptureRow, Repository, StorageError, connect
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE = 0, 1, 2
 
@@ -199,14 +202,9 @@ def diff(
     cfg = _config(ctx)
     if a == b:
         _fail("--a and --b must be different labels", EXIT_USAGE)
-    norm = Normalizer(cfg.normalization, cfg.redaction.placeholder_order)
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
-        side_a = norm.normalize_all(_exchange(r) for r in repo.list_captures(pid, a))
-        side_b = norm.normalize_all(_exchange(r) for r in repo.list_captures(pid, b))
-        for label, side in ((a, side_a), (b, side_b)):
-            if not side:
-                _fail(f"no captures for label {label!r} in project {project!r}")
+        side_a, side_b = _sides(cfg, repo, pid, project, a, b)
         diffs = diff_roles(side_a, side_b, endpoint=endpoint)
         first_a = _first_by_key(side_a)
         first_b = _first_by_key(side_b)
@@ -226,11 +224,78 @@ def diff(
     )
 
 
+Sides = tuple[tuple[CapturedExchange, ...], tuple[CapturedExchange, ...]]
+
+
+def _load_sides(cfg: AppConfig, repo: Repository, pid: int, a: str, b: str) -> Sides:
+    """Phase B normalized captures for both labels (stored captures are Phase A redacted)."""
+    norm = Normalizer(cfg.normalization, cfg.redaction.placeholder_order)
+    return (
+        norm.normalize_all(_exchange(r) for r in repo.list_captures(pid, a)),
+        norm.normalize_all(_exchange(r) for r in repo.list_captures(pid, b)),
+    )
+
+
+def _sides(cfg: AppConfig, repo: Repository, pid: int, project: str, a: str, b: str) -> Sides:
+    side_a, side_b = _load_sides(cfg, repo, pid, a, b)
+    for label, side in ((a, side_a), (b, side_b)):
+        if not side:
+            _fail(f"no captures for label {label!r} in project {project!r}")
+    return side_a, side_b
+
+
 def _first_by_key(items: tuple[CapturedExchange, ...]) -> dict[EndpointKey, CapturedExchange]:
     out: dict[EndpointKey, CapturedExchange] = {}
     for ex in items:
         out.setdefault(endpoint_key(ex), ex)
     return out
+
+
+# --- matrix ----------------------------------------------------------------------------------
+
+@app.command()
+def matrix(
+    ctx: typer.Context,
+    project: ProjectOpt,
+    a: Annotated[str, typer.Option("--a", help="Role A label.")],
+    b: Annotated[str, typer.Option("--b", help="Role B label.")],
+    fmt: Annotated[str, typer.Option("--format", "-f", help="md or json.")] = "md",
+    output: Annotated[Path | None, typer.Option("--output", "-o", help="Write to file instead of stdout.")] = None,
+) -> None:
+    """Authorization Boundary Matrix: Role A vs Role B status per endpoint (observations only)."""
+    cfg = _config(ctx)
+    if a == b:
+        _fail("--a and --b must be different labels", EXIT_USAGE)
+    if fmt not in ("md", "json"):
+        _fail("--format must be 'md' or 'json'", EXIT_USAGE)
+    with _repo(cfg) as repo:
+        pid = repo.require_project(project)
+        side_a, side_b = _sides(cfg, repo, pid, project, a, b)
+    m = build_matrix(side_a, side_b, a, b)
+    text = render_matrix_json(m) if fmt == "json" else render_matrix_md(m)
+    if output is None:
+        typer.echo(text, nl=False)
+        return
+    try:
+        path = write_report(text, output)
+    except OSError as exc:
+        _fail(f"cannot write {output}: {exc}")
+    typer.echo(f"wrote {path} ({len(m.rows)} endpoints: {summarize(m.rows) or 'none'})")
+
+
+def _export_matrix(
+    cfg: AppConfig, repo: Repository, pid: int, rows: list[AnomalyRow], a: str | None, b: str | None
+) -> BoundaryMatrix | None:
+    """Matrix for export: explicit --a/--b, else the single role pair recorded by `diff`."""
+    if a is None or b is None:
+        pairs = {(r.role_a, r.role_b) for r in rows}
+        if len(pairs) != 1:
+            return None
+        a, b = pairs.pop()
+    side_a, side_b = _load_sides(cfg, repo, pid, a, b)
+    if not side_a and not side_b:
+        return None
+    return build_matrix(side_a, side_b, a, b)
 
 
 # --- export ----------------------------------------------------------------------------------
@@ -243,21 +308,29 @@ def export(
     budget: Annotated[int | None, typer.Option("--budget", min=1, help="Total char budget.")] = None,
     include_reviewed: Annotated[bool, typer.Option("--include-reviewed")] = False,
     output: Annotated[Path | None, typer.Option("--output", "-o", help="Output file.")] = None,
+    with_matrix: Annotated[
+        bool, typer.Option("--matrix/--no-matrix", help="Append the compact boundary matrix section.")
+    ] = True,
+    a: Annotated[str | None, typer.Option("--a", help="Role A label for the matrix.")] = None,
+    b: Annotated[str | None, typer.Option("--b", help="Role B label for the matrix.")] = None,
 ) -> None:
     """Write a budgeted, redacted md/json report to disk."""
     cfg = _config(ctx)
     if fmt not in ("md", "json"):
         _fail("--format must be 'md' or 'json'", EXIT_USAGE)
+    if (a is None) != (b is None) or (a is not None and a == b):
+        _fail("--a and --b must be given together and differ", EXIT_USAGE)
     total = budget if budget is not None else cfg.export.budget
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
         rows = repo.list_anomalies(pid, include_reviewed=True)
         n_endpoints = len(repo.list_endpoints(pid))
+        bm = _export_matrix(cfg, repo, pid, rows, a, b) if with_matrix else None
     try:
         text = export_report(
             rows, project, fmt,  # type: ignore[arg-type]
             budget=total, per_item_budget=min(cfg.export.per_item_budget, total),
-            include_reviewed=include_reviewed, endpoint_count=n_endpoints,
+            include_reviewed=include_reviewed, endpoint_count=n_endpoints, matrix=bm,
         )
     except ExportError as exc:
         _fail(str(exc))
