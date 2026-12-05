@@ -15,8 +15,13 @@ Pipelines:
            replay.hostguard (DNS once, IP pin) -> replay.transport -> replay.outcome
            -> replay.persist (Phase A) -> storage (origin='replay'; hidden unless --include-replay)
 
+  status:  storage -> findings (stable finding IDs) -> Layer 1 dashboard (counts and IDs only)
+  export --profile claude: findings -> Layer 2 priority-ordered, capped briefing (stdout or -o)
+  show:    one finding_id -> Layer 3 redacted evidence + display-only verification templates
+  mark-reviewed: IDs and/or filters -> triage plan (--dry-run writes nothing) -> one transaction
+
 Exit codes: 0 ok, 1 operational error (unknown project, bad HAR, nothing to
-diff, unknown signature), 2 usage or invalid config.
+diff, unknown finding / signature), 2 usage or invalid config.
 """
 
 from __future__ import annotations
@@ -36,6 +41,7 @@ import typer
 
 from trafficdiff import __version__
 from trafficdiff.annotate import annotate
+from trafficdiff import briefing, findings as findings_mod, triage
 from trafficdiff.config import AppConfig, ConfigError, HostMatcher, load_config
 from trafficdiff.dedup import build_evidence, record_diffs
 from trafficdiff.differ import diff_roles
@@ -587,11 +593,34 @@ def export(
     b: Annotated[str | None, typer.Option("--b", help="Role B label for the matrix and signals.")] = None,
     roles: RolesOpt = None,
     include_replay: IncludeReplayOpt = False,
+    profile: Annotated[str | None, typer.Option(
+        "--profile", help="`claude`: priority-ordered, capped high-signal briefing (stdout unless -o).")] = None,
+    limit: Annotated[int | None, typer.Option(
+        "--limit", min=1, max=500, help=f"[--profile claude] Max findings shown (default {briefing.DEFAULT_LIMIT}).")]
+    = None,
+    priority: Annotated[str | None, typer.Option(
+        "--priority", help="[--profile claude] Only these priorities, e.g. R0,R1.")] = None,
+    unreviewed_only: Annotated[bool, typer.Option(
+        "--unreviewed-only", help="[--profile claude] Hide reviewed findings.")] = False,
 ) -> None:
-    """Write a budgeted, redacted md/json report to disk (sorted by Review Priority, R0 first)."""
+    """Write a budgeted, redacted md/json report to disk (sorted by Review Priority, R0 first).
+
+    With `--profile claude`: a bounded, token-efficient briefing with stable finding IDs and
+    display-only verification templates.
+    """
     cfg = _config(ctx)
     if fmt not in ("md", "json"):
         _fail("--format must be 'md' or 'json'", EXIT_USAGE)
+    if profile is not None:
+        if profile != "claude":
+            _fail("--profile must be 'claude'", EXIT_USAGE)
+        if budget is not None or include_reviewed or a is not None or b is not None or roles is not None:
+            _fail("--budget, --include-reviewed, --a/--b and --roles apply to the legacy export only", EXIT_USAGE)
+        _claude_export(cfg, project, fmt, output, limit or briefing.DEFAULT_LIMIT, priority, unreviewed_only,
+                       include_replay)
+        return
+    if limit is not None or priority is not None or unreviewed_only:
+        _fail("--limit, --priority and --unreviewed-only need --profile claude", EXIT_USAGE)
     if (a is None) != (b is None) or (a is not None and a == b):
         _fail("--a and --b must be given together and differ", EXIT_USAGE)
     total = budget if budget is not None else cfg.export.budget
@@ -628,16 +657,62 @@ def export(
 @app.command("mark-reviewed")
 def mark_reviewed(
     ctx: typer.Context,
-    signature_id: Annotated[str, typer.Argument(help="16-char signature id.")],
     project: ProjectOpt,
+    finding_ids: Annotated[list[str] | None, typer.Argument(
+        help="Finding IDs (df_/rp_ + 16 hex) or legacy 16-char signature ids.", show_default=False)] = None,
+    endpoint: Annotated[str | None, typer.Option(
+        "--endpoint", help="Endpoint template or glob, e.g. '/api/users/{id}' or '*/admin/*'.")] = None,
+    priority: Annotated[str | None, typer.Option("--priority", help="Only these priorities, e.g. R2,R3.")] = None,
+    signal_type: Annotated[str | None, typer.Option(
+        "--signal-type", help="Comma-separated signal types (diff kinds, classifications, replay observations).")]
+    = None,
+    note: Annotated[str | None, typer.Option("--note", help="Review note (secret-redacted before storage).")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the exact matches; change nothing.")] = False,
+    include_replay: IncludeReplayOpt = False,
 ) -> None:
-    """Mark a finding as reviewed (hidden from exports and --unreviewed)."""
+    """Mark findings reviewed by ID and/or filters (AND). Deterministic and idempotent."""
     cfg = _config(ctx)
+    ids_in = finding_ids or []
+    legacy = (len(ids_in) == 1 and endpoint is None and priority is None and signal_type is None
+              and note is None and not dry_run and not include_replay)
+    try:
+        ids = findings_mod.parse_refs(ids_in)
+        prios = findings_mod.parse_priorities(priority)
+        signals = findings_mod.parse_signal_types(signal_type)
+    except findings_mod.SelectionError as exc:
+        _fail(str(exc), EXIT_USAGE)
+    if not ids and endpoint is None and prios is None and signals is None:
+        _fail("give finding IDs and/or --endpoint / --priority / --signal-type (nothing is marked by default)",
+              EXIT_USAGE)
+    if any(i.startswith("rp_") for i in ids) and not include_replay:
+        _fail("replay finding IDs (rp_) need --include-replay", EXIT_USAGE)
+    clean_note = triage.redact_note(note, Redactor(cfg.redaction)) if note is not None else None
     with _repo(cfg) as repo:
-        ok = repo.mark_reviewed(repo.require_project(project), signature_id)
-    if not ok:
-        _fail(f"unknown signature_id {signature_id!r} in project {project!r}")
-    typer.echo(f"marked {signature_id} reviewed")
+        pid = repo.require_project(project)
+        every = findings_mod.load_findings(repo, pid, include_replay)
+        known = {f.finding_id for f in every}
+        unknown = [i for i in ids if i not in known]
+        if unknown:
+            what = "signature_id" if legacy and len(ids_in[0].strip()) == 16 else "finding id"
+            _fail(f"unknown {what} {(ids_in[0] if legacy else ', '.join(unknown))!r} in project {project!r}")
+        selected = findings_mod.select(every, ids=ids, endpoint=endpoint, priorities=prios, signal_types=signals)
+        p = triage.plan(selected, clean_note)
+        if not dry_run:
+            triage.apply(repo, pid, p)
+    if legacy:
+        typer.echo(f"marked {ids_in[0]} reviewed")
+        return
+    verb = "would change" if dry_run else "changed"
+    typer.echo(f"{'dry-run: ' if dry_run else ''}matched {len(p.matched)}; {verb} {p.changed} "
+               f"({len(p.newly_reviewed)} newly reviewed, {len(p.note_updated)} note updated, "
+               f"{len(p.unchanged)} unchanged)")
+    for label, group in (("reviewed", p.newly_reviewed), ("note", p.note_updated), ("unchanged", p.unchanged)):
+        for fid in group:
+            typer.echo(f"  {label:<9} {fid}")
+    if clean_note is not None and clean_note != note:
+        typer.echo("note: secrets / identifiers were redacted before storage")
+    if dry_run:
+        typer.echo("dry-run: nothing written")
 
 
 @app.command("list")
@@ -657,6 +732,84 @@ def list_cmd(
     typer.echo(f"{len(rows)} findings")
     if rows:
         typer.echo(PRIORITY_NOTE)
+
+# --- v1.0 analyst workflow: status / show / claude briefing -------------------------------------
+
+def _context(cfg: AppConfig, repo: Repository, pid: int, project: str, include_replay: bool) -> briefing.Context:
+    return briefing.Context(
+        repo=repo, project_id=pid, project=project, redactor=Redactor(cfg.redaction),
+        unauth_roles=tuple(cfg.review.unauthenticated_roles),
+        credential_headers=CREDENTIAL_HEADERS | {h.lower() for h in cfg.redaction.sensitive_headers},
+        include_replay=include_replay,
+        replay_credential_headers={role: tuple(c.headers) for role, c in cfg.replay.credentials.items()},
+    )
+
+
+@app.command()
+def status(
+    ctx: typer.Context,
+    project: ProjectOpt,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
+    include_replay: IncludeReplayOpt = False,
+) -> None:
+    """Layer 1: compact project dashboard (counts and finding IDs only; never bodies or evidence)."""
+    cfg = _config(ctx)
+    with _repo(cfg) as repo:
+        pid = repo.require_project(project)
+        c = _context(cfg, repo, pid, project, include_replay)
+        data = briefing.status_data(c, findings_mod.load_findings(repo, pid, include_replay))
+    typer.echo(briefing.render_status_json(data) if as_json else briefing.render_status_text(data))
+
+
+def _claude_export(cfg: AppConfig, project: str, fmt: str, output: Path | None, limit: int,
+                   priority: str | None, unreviewed_only: bool, include_replay: bool) -> None:
+    try:
+        prios = findings_mod.parse_priorities(priority)
+    except findings_mod.SelectionError as exc:
+        _fail(str(exc), EXIT_USAGE)
+    with _repo(cfg) as repo:
+        pid = repo.require_project(project)
+        c = _context(cfg, repo, pid, project, include_replay)
+        every = findings_mod.load_findings(repo, pid, include_replay)
+        chosen = findings_mod.select(every, priorities=prios, unreviewed_only=unreviewed_only)
+        filters = {"priority": ",".join(prios) if prios else None, "unreviewed_only": unreviewed_only,
+                   "include_replay": include_replay, "limit": limit}
+        data = briefing.briefing_data(c, every, chosen, limit, filters)
+    text = briefing.render_briefing_json(data) if fmt == "json" else briefing.render_briefing_md(data)
+    if output is None:
+        typer.echo(text, nl=False)
+        return
+    try:
+        path = write_report(text, output)
+    except OSError as exc:
+        _fail(f"cannot write {output}: {exc}")
+    typer.echo(f"wrote {path} ({len(text)} chars, {data['totals']['shown']} of {data['totals']['matched']} findings)")
+
+
+@app.command()
+def show(
+    ctx: typer.Context,
+    finding_id: Annotated[str, typer.Argument(help="Finding ID (df_/rp_ + 16 hex) or a 16-char signature id.")],
+    project: ProjectOpt,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
+    include_replay: IncludeReplayOpt = False,
+) -> None:
+    """Layer 3: redacted, secret-free evidence for one finding, with display-only verification templates."""
+    cfg = _config(ctx)
+    try:
+        (fid,) = findings_mod.parse_refs([finding_id])
+    except findings_mod.SelectionError as exc:
+        _fail(str(exc), EXIT_USAGE)
+    if fid.startswith("rp_") and not include_replay:
+        _fail("replay finding IDs (rp_) need --include-replay", EXIT_USAGE)
+    with _repo(cfg) as repo:
+        pid = repo.require_project(project)
+        found = briefing.find_one(findings_mod.load_findings(repo, pid, include_replay), fid)
+        if found is None:
+            _fail(f"unknown finding id {finding_id!r} in project {project!r}")
+        data = briefing.show_data(_context(cfg, repo, pid, project, include_replay), found)
+    typer.echo(briefing.render_show_json(data) if as_json else briefing.render_show_text(data), nl=False)
+
 
 # --- replay (v0.4) ----------------------------------------------------------------------------
 #
