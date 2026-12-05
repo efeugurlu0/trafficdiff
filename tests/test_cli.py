@@ -225,4 +225,4 @@ def test_console_script_registered() -> None:
 def test_module_runs_as_subprocess(ws: Path) -> None:
     proc = subprocess.run([sys.executable, "-m", "trafficdiff.cli", "--version"],
                           capture_output=True, text=True, check=False)
-    assert proc.returncode == 0 and proc.stdout.strip() == "0.1.0"
+    assert proc.returncode == 0 and proc.stdout.strip() == "0.3.0"

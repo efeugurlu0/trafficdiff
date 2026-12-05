@@ -34,7 +34,7 @@ export:
 
 storage:
   db_path: .trafficdiff/trafficdiff.db
-  # schema versioned via PRAGMA user_version = 1
+  # schema versioned via PRAGMA user_version = 2 (v1 databases upgrade on open)
 
 signals:
   # Optional literal canary strings planted in Role A data (min 4 chars); only keyed hashes are stored
@@ -51,3 +51,10 @@ noise:
   # Known legitimate shared IDs (shared tenant/org IDs): matched via the per-project
   # HMAC key and suppressed from cross-role overlap; never written to SQLite
   ignore_identifiers: []
+
+review:
+  # Review Priority (R0-R3) orders analyst attention; it is NOT a vulnerability severity rating.
+  # Role labels meaning "no credentials" (case and separators ignored)
+  unauthenticated_roles: [unauth, unauthenticated, anonymous, anon, public, logged-out, noauth, none]
+  # Response fields whose presence differs between auth contexts on same-status 2xx -> R0
+  sensitive_fields: [email, phone, ssn, password, passwordHash, address, dob, birthDate, salary, iban, cardNumber, creditCard, apiKey, secret, token, role, roles, isAdmin, permissions, balance, tenantId, ownerId]

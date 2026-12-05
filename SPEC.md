@@ -3,9 +3,12 @@
 ## 1. Purpose
 
 TrafficDiff is a local, strictly passive Python CLI for access-boundary review.
-It takes HAR captures or Burp Suite XML exports recorded by two accounts (Role A and Role B) against the
-same application, removes secrets and volatile noise, and reports where the
-**structure** of their JSON responses differs. The output is a compact,
+It takes HAR captures or Burp Suite XML exports recorded by two or more accounts
+(Role A and Role B, or any set of auth contexts such as `admin`, `member`, `guest`,
+`unauth`) against the same application, removes secrets and volatile noise, and
+reports where the **structure** of their JSON responses and their status codes
+differ. It is a deterministic analysis engine that shows researchers which
+authorization boundaries to inspect; it never emits vulnerability verdicts. The output is a compact,
 redacted, size-budgeted Markdown or JSON report.
 
 It makes no network requests, replays nothing and calls no LLM or external API.
@@ -15,6 +18,7 @@ It makes no network requests, replays nothing and calls no LLM or external API.
 - Safe by default: secrets are redacted before anything touches disk.
 - Low noise: pagination, timestamps, IDs and per-request headers do not create findings.
 - Honest output: findings are observations, never "confirmed vulnerabilities".
+  Review Priority (`R0`–`R3`) orders analyst attention and is not a severity rating.
 
 ### Non-goals
 - Active testing of any kind: HTTP clients, replay, fuzzing, crawling or payloads.
@@ -29,15 +33,20 @@ depend only on modules earlier in this list:
 
 | # | Module | Responsibility |
 |---|---|---|
-| 1 | `config` | YAML schema and validation; anchored host allowlist matcher |
+| 1 | `config` | YAML schema and validation; anchored host allowlist matcher; `noise` and `review` settings |
+| 1b | `identity` | Identity model (endpoint, method, operation, concrete resource hash, auth context, outcome) |
 | 2 | `importer` | Pure HAR and Burp XML parsers, format detection and scope filter; it never redacts |
 | 3 | `storage` | SQLite schema, migrations, typed repository layer |
 | 4 | `inventory` | Path templating, GraphQL operation keys and endpoint grouping |
+| 4b | `graphql` | Batched GraphQL request decomposition |
 | 5 | `redactor` | Phase A: security-critical redaction |
 | 6 | `normalizer` | Phase B: noise reduction and canonical form |
 | 7 | `differ` | Role A vs Role B structural diff and classification |
-| 8 | `matrix` | Authorization Boundary Matrix: per-endpoint status observations |
-| 8b | `signals` | Passive review signals: identifier overlap, mass-assignment surface |
+| 7b | `noise` | `ignore_paths`, `ignore_json_paths`, `ignore_identifiers` |
+| 7c | `priority` | Deterministic Review Priority `R0`–`R3` |
+| 7d | `observations`, `jwtmeta` | `passive_security_observation`: CORS, cache, JWT structure |
+| 8 | `matrix` | Authorization Boundary Matrix: two-role layout and N auth contexts |
+| 8b | `signals` | Passive review signals: identifier overlap, mass-assignment surface, passive observations |
 | 9 | `dedup` | Deterministic signatures, evidence and occurrence counting |
 | 10 | `exporter` | Budgeted Markdown and JSON reports (with compact matrix and signals sections) |
 | 11 | `cli` | Command surface; the only module that wires the others together |
@@ -48,8 +57,9 @@ HAR producers, a ranker) can reuse it unchanged.
 ## 3. Pipeline
 
 ```
-import:  HAR / Burp XML ─▶ importer (scope filter) ─▶ identifier hashes (in memory)
-         ─▶ redactor (Phase A) ─▶ GraphQL op + request key paths ─▶ storage + inventory
+import:  HAR / Burp XML ─▶ importer (scope filter) ─▶ noise.ignore_paths ─▶ GraphQL batch split
+         ─▶ identifier hashes + JWT structure (in memory) ─▶ redactor (Phase A, fail closed)
+         ─▶ GraphQL op + request key paths + concrete resource hash ─▶ storage + inventory
 diff:    storage ─▶ normalizer (Phase B) ─▶ differ ─▶ dedup ─▶ storage (anomalies)
 matrix:  storage ─▶ normalizer (Phase B) ─▶ matrix ─▶ stdout or file
 signals: storage ─▶ normalizer (Phase B) ─▶ signals ─▶ stdout or file
@@ -57,6 +67,24 @@ export:  storage ─▶ exporter (+ matrix, + signals) ─▶ report file
 ```
 
 Phase A runs **before** persistence, so the database holds only redacted captures.
+It is **fail closed**: the whole file is prepared in memory first; any error while
+handling raw data, or a failed post-check (a JWT left anywhere, a sensitive header
+not replaced), aborts the file before anything is written. The error message is
+fixed text with no chained exception, so no raw value can surface in output,
+logs or tracebacks. Skipped-entry warnings never echo input values.
+
+**GraphQL batches.** A POST whose JSON body is an array of operation objects
+(on a `/graphql` path, or each with a GraphQL-shaped `query`; at most 100) is split
+into one record per operation (`::<opName>` or `::<anonymous>`). If the response is
+a JSON array of the same length, item `i` pairs with operation `i`; otherwise each
+operation record keeps status and headers but no body.
+
+**Noise filtering** (`noise:` in config.yaml, empty by default): `ignore_paths`
+(glob, or regex with `re:`) are skipped at import and in every analysis;
+`ignore_json_paths` (`*.requestId`, `meta.timestamp`; a match covers the subtree)
+drop structural diff changes before classification and signatures;
+`ignore_identifiers` are hashed with the project key in memory and removed from
+identifier overlap, so their raw values never reach SQLite.
 Phase B runs at diff time, so normalization rules can change without re-importing.
 
 ### 3.1 Scope filtering (`config.yaml`)
@@ -244,6 +272,48 @@ status of the first capture for each role, with one neutral observation:
 These are supporting observations. They are not stored as findings, do not
 affect classification, and never state that anything is exploitable.
 
+**N auth contexts.** `matrix --roles a,b,c` (or `--roles all`, or no role flags)
+generalizes the table to any number of contexts, auto-discovered from role labels.
+Endpoint rows carry one status column per context, a `Schema (2xx)` column (`same`
+/ `diverged` / `-`: any structural difference between the 2xx responses, honouring
+`ignore_json_paths`), an observation (`same_status_review`, `access_diverged`,
+`status_diverged`, `single_context_only`) and a Review Priority. A separate
+concrete-resource view (never mixed with endpoint rows) counts, per endpoint,
+distinct `concrete_resource_hash` values per context, resources captured for two or
+more contexts, and how many of those got different status classes. `--a/--b`
+keeps the two-role layout above byte for byte.
+
+### Review Priority
+
+Every finding, signal, matrix row and passive observation gets a deterministic
+Review Priority. **It orders analyst attention; it is NOT a vulnerability
+severity rating**, and output says so.
+
+| Priority | Rule |
+|---|---|
+| `R0` | Cross-role identifier overlap on 2xx; a field from `review.sensitive_fields` present for one context and absent for the other on same-status 2xx responses; an `review.unauthenticated_roles` context getting 2xx alongside another context (endpoint or same concrete resource) |
+| `R1` | Same-status structural JSON divergence; a mass-assignment candidate never seen in a captured write body |
+| `R2` | Status divergence in the matrix; concrete resources answered with different status classes; notable passive observations; write candidates already sent |
+| `R3` | Body differences across status classes, value/header/metadata drift, single-context rows, routine observations |
+
+### Passive security observations
+
+Items labelled `passive_security_observation`, computed from captured traffic only:
+
+| Check | Priority |
+|---|---|
+| `cors_wildcard_with_credentials`, `cors_null_origin_with_credentials`, `cors_reflected_origin_with_credentials` (cross-site Origin echoed, ACAC true) | R2 |
+| `cors_divergence_across_contexts` (value-free profile differs per context) | R3 |
+| `cache_public_on_authenticated_response` (authenticated 2xx JSON with `public`) | R2 |
+| `cache_missing_private_no_store` (neither `no-store` nor `private`) | R3 |
+| `jwt_alg_none` | R2 |
+| `jwt_claim_set_divergence`, `jwt_header_divergence` | R3 |
+
+Authenticated = context not in `review.unauthenticated_roles` and a credential
+header name present in the request. JWT metadata is taken before Phase A and holds
+only the location (e.g. `request_header:authorization`), header `alg`, whether `kid`
+exists, and claim key names; values, signatures and tokens are never kept.
+
 ### Review signals
 
 `trafficdiff signals --a A --b B` (and a one-line count after `diff`) lists
@@ -283,25 +353,37 @@ signature_id = sha256(f"{method}:{endpoint_template}:{','.join(sorted(diff_paths
 
 ## 7. Data model (SQLite)
 
-The schema version is tracked with `PRAGMA user_version = 1`, and foreign keys are on.
-Additive extensions (new columns with defaults, new tables) are applied
-idempotently on every connect, so existing v1 databases keep working.
+The schema version is tracked with `PRAGMA user_version = 2`, and foreign keys are on.
+Opening a v1 database upgrades it in one transaction: identity columns are added
+when missing, existing rows are backfilled (`endpoint_identity`, `status_class`,
+`concrete_resource_hash` from the stored URL, `review_priority` from the
+classification), the `exchange_identity` view is created and `user_version` is set
+to 2. Any error rolls back to the untouched v1 database; running it again is a no-op.
+A newer version than supported is refused.
+
+The identity model (`exchange_identity` view) names each field explicitly:
+`endpoint_identity` (normalized route), `http_method`, `operation_identity`
+(GraphQL operation or null), `concrete_resource_hash` (HMAC-SHA256 with the project
+key over host, raw path, sorted query pairs and GraphQL operation + variables;
+method excluded), `auth_context` (role label), `response_structure` (redacted body;
+missing / null / empty stay distinct) and `authorization_outcome` (status code, plus
+`status_class`).
 
 | Table | Key columns |
 |---|---|
 | `projects` | `name UNIQUE`, `config_path`, `created_at` |
 | `endpoints` | `project_id`, `method`, `host`, `path_template`, `query_keys`, `content_type`, `hit_count`; unique on all six |
-| `captures` | `project_id`, `endpoint_id`, `role_label`, `source_file`, request and response fields (Phase A redacted), `graphql_operation`, `request_key_paths` (JSON list; never request body values) |
+| `captures` | `project_id`, `endpoint_id`, `role_label`, `source_file`, request and response fields (Phase A redacted), `graphql_operation`, `request_key_paths` (JSON list; never request body values), `endpoint_identity`, `concrete_resource_hash`, `status_class`, `jwt_metadata` (structure only) |
 | `identifier_sightings` | `capture_id`, `kind` (`marker`/`email`/`uuid`/`token`), `id_hash`, `json_path`; never raw values |
 | `project_keys` | `project_id`, random `hmac_key` for identifier hashing |
-| `anomalies` | `signature_id TEXT NOT NULL`, `classification` and `confidence` (CHECK-constrained), `anomaly_types`, `diff_paths`, `diff_summary`, `redacted_evidence`, `limitations`, `occurrence_count INTEGER NOT NULL DEFAULT 1`, `first_seen_at`, `last_seen_at`, `reviewed INTEGER NOT NULL DEFAULT 0`, `reviewed_at TEXT`; `UNIQUE(project_id, signature_id)` |
+| `anomalies` | `signature_id TEXT NOT NULL`, `classification` and `confidence` (CHECK-constrained), `anomaly_types`, `diff_paths`, `diff_summary`, `redacted_evidence`, `limitations`, `occurrence_count INTEGER NOT NULL DEFAULT 1`, `first_seen_at`, `last_seen_at`, `reviewed INTEGER NOT NULL DEFAULT 0`, `reviewed_at TEXT`, `review_priority` (`R0`–`R3`); `UNIQUE(project_id, signature_id)` |
 
 The uniqueness constraint is composite rather than global, so two projects can
 hold the same signature.
 
 ## 8. Export
 
-Each record has exactly these fields: `signature_id`, `endpoint`,
+Each record has exactly these fields: `signature_id`, `review_priority`, `endpoint`,
 `classification` (`informational_observation` or `structural_anomaly`),
 `confidence` (`low`, `medium` or `high`), `occurrence_count`, `diff_summary`,
 `redacted_evidence` and `limitations`.
@@ -312,13 +394,16 @@ final file. When a budget is exceeded:
 1. `redacted_evidence` is truncated, then `diff_summary`, then `limitations`.
    Each cut ends with `... [truncated N chars]`, where N is measured against the
    original text.
-2. `signature_id`, `endpoint`, `classification`, `confidence` and
+2. `signature_id`, `review_priority`, `endpoint`, `classification`, `confidence` and
    `occurrence_count` are never truncated.
 3. If the report is still too large, whole lowest-priority records are omitted
    and counted in `omitted`.
 
 **Ordering and output.**
-- Records are ordered structural first, then by confidence, then by occurrence count.
+- Records are ordered by Review Priority (`R0` first), then structural first, then
+  by confidence, then by occurrence count; budget trimming drops from the end.
+- Any non-empty report states that Review Priority orders analyst attention and is
+  not a vulnerability severity rating (`review_priority_note` in JSON).
 - Reviewed records are excluded unless `--include-reviewed` is given.
 - Reports contain no timestamps. JSON is generated from objects, so it always parses.
 
@@ -328,11 +413,14 @@ recorded by `diff`. It may use at most 25% of the total budget, so findings keep
 the rest; rows that do not fit are dropped lowest priority first
 (`role_b_only`, `role_a_only`, `status_diverged`, `same_status_review`,
 `access_diverged`) and counted in the section's `omitted`. `--no-matrix` turns it off.
+`--roles a,b,c|all` appends the N-context matrix instead (endpoint rows, then
+concrete-resource rows, both trimmed lowest Review Priority first).
 
 **Review signals section.** Also by default (`review_signals` in JSON), for the
 same role pair, capped at 15% of the total budget, so matrix plus signals never
-take more than 40%. Overlaps are kept first, then mass-assignment candidates not
-yet seen in a write body; the rest are counted in `omitted`. An empty signal
+take more than 40%. Items are kept by Review Priority across overlaps,
+mass-assignment candidates and passive security observations; the rest are
+counted in `omitted`. An empty signal
 set adds nothing. `--no-signals` turns it off.
 
 ## 9. CLI
@@ -343,10 +431,11 @@ trafficdiff import <file.har|file.xml>... --project <name> --label <role_label> 
 trafficdiff import har <file.har> --project <name> --label <role_label>      (legacy form)
 trafficdiff inventory --project <name>
 trafficdiff diff --project <name> --a <label_a> --b <label_b> [--endpoint <template>]
-trafficdiff matrix --project <name> --a <label_a> --b <label_b> [--format md|json] [-o <file>]
+trafficdiff matrix --project <name> [--a <label_a> --b <label_b> | --roles <a,b,...>|all] [--format md|json] [-o <file>]
 trafficdiff signals --project <name> --a <label_a> --b <label_b> [--format md|json] [-o <file>]
 trafficdiff export --project <name> --format md|json --budget 8000 [--include-reviewed]
-                   [--matrix|--no-matrix] [--signals|--no-signals] [--a <label_a> --b <label_b>] [-o <file>]
+                   [--matrix|--no-matrix] [--signals|--no-signals] [--a <label_a> --b <label_b>]
+                   [--roles <a,b,...>|all] [-o <file>]
 trafficdiff mark-reviewed <signature_id> --project <name>
 trafficdiff list --project <name> [--unreviewed]
 ```
@@ -384,6 +473,14 @@ resolved from the working directory.
   is never reversible and never stored raw.
 - **Overlap is plain set intersection.** Identifiers both roles legitimately see
   (a shared tenant ID) match too; the signal points at places to look, nothing more.
+- **Concrete resource hashes keep the stored URL.** The hash is the comparison and
+  reporting key, so reports never show concrete IDs; the Phase A-redacted URL and
+  path columns are kept as in v0.2 (numeric IDs are not secrets under Phase A)
+  because diff, inventory and evidence read them.
+- **Unpaired GraphQL batch responses get no body.** Guessing which response item
+  belongs to which operation would create false structural differences.
+- **Same site is approximated by the last two DNS labels** for reflected-origin
+  CORS checks (no public suffix list, to stay offline and dependency-free).
 - **Budget overflow drops whole records.** Protected metadata is never cut. The
   number of dropped records is reported instead.
 
@@ -406,3 +503,10 @@ resolved from the working directory.
 - Signal tests check that no raw email, marker, token or UUID reaches the
   sightings table or any signals output, and that request body values never
   reach SQLite.
+- The zero-secret leak suite plants canaries in headers, cookies, URLs, JSON,
+  multipart, base64, JWTs, GraphQL batches and Burp XML, runs every command in
+  WAL journal mode, and scans the `.db`, `-wal` and `-shm` files, md/json reports,
+  CLI output, DEBUG logs, the tracebacks of simulated redaction failures and
+  crashes, and the temp directory for zero occurrences.
+- Migration tests cover fresh databases, v1 upgrades with and without Phase 2A
+  columns, idempotency and rollback on failure.

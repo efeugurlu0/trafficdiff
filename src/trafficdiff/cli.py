@@ -1,12 +1,13 @@
 """Module 10 — cli: typer CLI wiring every module.
 
 Pipelines:
-  import:  importer (pure; HAR or Burp XML) -> identifier hashes (in memory)
-           -> redactor (Phase A) -> GraphQL operation + request key paths
+  import:  importer (pure; HAR or Burp XML) -> noise.ignore_paths -> GraphQL batch split
+           -> identifier hashes + JWT structure (in memory) -> redactor (Phase A, fail closed,
+           whole file before any write) -> GraphQL operation, request key paths, resource hash
            -> storage + inventory endpoints (no raw secret is ever written to SQLite)
   diff:    storage -> normalizer (Phase B) -> differ -> dedup (evidence + upsert)
   matrix:  storage -> normalizer (Phase B) -> Authorization Boundary Matrix
-           (neutral status observations per endpoint, never findings)
+           (--a/--b two-role layout, or N auth contexts with Review Priority; never findings)
   signals: storage -> normalizer (Phase B) -> passive review signals
            (identifier overlap, mass-assignment surface; never findings)
   export:  storage -> exporter (budgeted md/json + compact matrix + signals) -> file on disk
@@ -73,7 +74,8 @@ EXIT_OK, EXIT_ERROR, EXIT_USAGE = 0, 1, 2
 
 app = typer.Typer(
     name="trafficdiff",
-    help="Passive, offline HAR / Burp XML analyzer and Role A vs Role B structural JSON differ.",
+    help="Passive, offline HAR / Burp XML analyzer: structural JSON diff and authorization boundary "
+         "matrix across auth contexts. Review Priority (R0-R3) orders attention; it is not a severity.",
     no_args_is_help=True,
     add_completion=False,
     pretty_exceptions_enable=False,
