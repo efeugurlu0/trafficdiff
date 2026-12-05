@@ -32,7 +32,7 @@ Missing vs null vs empty (never conflated):
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -325,7 +325,11 @@ def _parse(body: str | None) -> tuple[bool, Any]:
         return False, None
 
 
-def diff_exchanges(a: DiffableExchange, b: DiffableExchange) -> list[Change]:
+IgnorePath = Callable[[str], bool]
+
+
+def diff_exchanges(a: DiffableExchange, b: DiffableExchange, ignore: IgnorePath | None = None) -> list[Change]:
+    """All changes between two exchanges; `ignore(path)` drops JSON body changes (noise rules)."""
     changes: list[Change] = []
     if a.status_code != b.status_code:
         changes.append(Change("status", STATUS_CODE, str(a.status_code), str(b.status_code)))
@@ -340,7 +344,7 @@ def diff_exchanges(a: DiffableExchange, b: DiffableExchange) -> list[Change]:
     ja, va = _parse(a.response_body)
     jb, vb = _parse(b.response_body)
     if ja and jb:
-        changes.extend(diff_json(va, vb))
+        changes.extend(c for c in diff_json(va, vb) if ignore is None or not ignore(c.path))
     elif ja != jb:
         changes.append(Change("$", BODY_FORMAT, "json" if ja else "non-json", "json" if jb else "non-json"))
     elif (a.response_body or "") != (b.response_body or ""):
@@ -360,8 +364,12 @@ def diff_roles(
     role_a: Sequence[DiffableExchange],
     role_b: Sequence[DiffableExchange],
     endpoint: str | None = None,
+    ignore: IgnorePath | None = None,
 ) -> list[EndpointDiff]:
-    """Compare matching endpoints across roles; `endpoint` filters by path template."""
+    """Compare matching endpoints across roles; `endpoint` filters by path template.
+
+    `ignore` is the noise filter for JSON paths (`noise.ignore_json_paths`).
+    """
     ga, gb = first_per_endpoint(role_a), first_per_endpoint(role_b)
     results: list[EndpointDiff] = []
     for key in sorted(ga.keys() | gb.keys()):
@@ -372,7 +380,7 @@ def diff_roles(
             kind = ENDPOINT_ONLY_IN_A if eb is None else ENDPOINT_ONLY_IN_B
             changes: tuple[Change, ...] = (Change("endpoint", kind),)
         else:
-            changes = tuple(diff_exchanges(ea, eb))
+            changes = tuple(diff_exchanges(ea, eb, ignore))
         if changes:
             results.append(EndpointDiff(
                 key=key,

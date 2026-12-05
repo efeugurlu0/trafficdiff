@@ -41,3 +41,13 @@ signals:
   identifier_markers: []
   # Sensitive-looking response fields for the mass-assignment surface indicator
   mass_assignment_fields: [role, roles, isAdmin, is_admin, permissions, plan, tier, orgId, tenantId, ownerId, verified, balance, credits]
+
+noise:
+  # Optional noise suppression; empty lists (the default) suppress nothing.
+  # Request paths to skip: glob, or regex with a "re:" prefix
+  ignore_paths: []          # e.g. ["/static/*", "*.png", "re:^/api/v[0-9]+/telemetry"]
+  # JSON paths ignored by the structural diff (and everything below them)
+  ignore_json_paths: []     # e.g. ["*.requestId", "meta.timestamp"]
+  # Known legitimate shared IDs (shared tenant/org IDs): matched via the per-project
+  # HMAC key and suppressed from cross-role overlap; never written to SQLite
+  ignore_identifiers: []

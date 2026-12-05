@@ -37,6 +37,7 @@ from trafficdiff.identity import concrete_resource_hash, graphql_variables
 from trafficdiff.importer import FORMATS, CapturedExchange, CaptureImportError, import_capture
 from trafficdiff.inventory import EndpointKey, endpoint_key, graphql_operation
 from trafficdiff.matrix import BoundaryMatrix, build_matrix, render_matrix_json, render_matrix_md, summarize
+from trafficdiff.noise import NoiseFilter
 from trafficdiff.normalizer import Normalizer
 from trafficdiff.redactor import Redactor
 from trafficdiff.signals import (
@@ -164,6 +165,7 @@ def import_cmd(
         _fail(f"--format must be one of: auto, {', '.join(FORMATS)}", EXIT_USAGE)
     matcher = HostMatcher(cfg.scope)
     redactor = Redactor(cfg.redaction)
+    noise = NoiseFilter(cfg.noise)
     markers = cfg.signals.identifier_markers
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
@@ -174,7 +176,9 @@ def import_cmd(
             except CaptureImportError as exc:
                 _fail(str(exc))
             endpoints: set[int] = set()
-            records = decompose_all(result.exchanges)  # GraphQL batches -> one record per operation
+            kept = [ex for ex in result.exchanges if not noise.ignores_path(ex.path)]
+            ignored = len(result.exchanges) - len(kept)
+            records = decompose_all(kept)  # GraphQL batches -> one record per operation
             for raw in records:
                 # identifier values are hashed in memory before redaction; raw values never persist
                 ids = hashed_sightings(id_key, extract_identifiers(
@@ -185,11 +189,12 @@ def import_cmd(
                 endpoints.add(eid)
                 cid = repo.add_capture(pid, _capture_in(ex, label, result.source_file), endpoint_id=eid)
                 repo.add_sightings(pid, cid, ids)
-            batch = f", {len(records)} records after GraphQL batch split" if len(records) != len(result.exchanges) else ""
+            batch = f", {len(records)} records after GraphQL batch split" if len(records) != len(kept) else ""
+            noisy = f", {ignored} ignored by noise rules" if ignored else ""
             typer.echo(
-                f"imported {len(result.exchanges)} exchanges{batch} into {project!r} as {label!r} "
+                f"imported {len(kept)} exchanges{batch} into {project!r} as {label!r} "
                 f"({len(endpoints)} endpoints; skipped {result.skipped_out_of_scope} out of scope, "
-                f"{result.skipped_invalid} invalid)"
+                f"{result.skipped_invalid} invalid{noisy})"
             )
 
 
@@ -258,7 +263,7 @@ def diff(
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
         side_a, side_b = _sides(cfg, repo, pid, project, a, b)
-        diffs = diff_roles(side_a, side_b, endpoint=endpoint)
+        diffs = diff_roles(side_a, side_b, endpoint=endpoint, ignore=NoiseFilter(cfg.noise).ignores_json_path)
         first_a = _first_by_key(side_a)
         first_b = _first_by_key(side_b)
         evidence = {d.key: build_evidence(d, first_a.get(d.key), first_b.get(d.key)) for d in diffs}
@@ -284,11 +289,14 @@ Sides = tuple[tuple[CapturedExchange, ...], tuple[CapturedExchange, ...]]
 
 def _load_sides(cfg: AppConfig, repo: Repository, pid: int, a: str, b: str) -> Sides:
     """Phase B normalized captures for both labels (stored captures are Phase A redacted)."""
+    return _load_role(cfg, repo, pid, a), _load_role(cfg, repo, pid, b)
+
+
+def _load_role(cfg: AppConfig, repo: Repository, pid: int, label: str) -> tuple[CapturedExchange, ...]:
+    """Phase B normalized captures for one auth context, minus `noise.ignore_paths`."""
     norm = Normalizer(cfg.normalization, cfg.redaction.placeholder_order)
-    return (
-        norm.normalize_all(_exchange(r) for r in repo.list_captures(pid, a)),
-        norm.normalize_all(_exchange(r) for r in repo.list_captures(pid, b)),
-    )
+    noise = NoiseFilter(cfg.noise)
+    return norm.normalize_all(_exchange(r) for r in repo.list_captures(pid, label) if not noise.ignores_path(r.path))
 
 
 def _sides(cfg: AppConfig, repo: Repository, pid: int, project: str, a: str, b: str) -> Sides:
@@ -366,15 +374,17 @@ def _signals(
 ) -> ReviewSignals:
     """Passive review signals for a role pair (identifier hashes + normalized captures)."""
     side_a, side_b = sides if sides is not None else _load_sides(cfg, repo, pid, a, b)
+    noise = NoiseFilter(cfg.noise)
     labels = {
         r.id: endpoint_label(_exchange(r))
-        for label in (a, b) for r in repo.list_captures(pid, label)
+        for label in (a, b) for r in repo.list_captures(pid, label) if not noise.ignores_path(r.path)
     }
     sightings = [
         Sighting(s.role_label, s.status_code, labels[s.capture_id], s.kind, s.id_hash, s.json_path)
         for s in repo.list_sightings(pid) if s.capture_id in labels
     ]
-    return build_signals(a, b, sightings, (*side_a, *side_b), cfg.signals.mass_assignment_fields)
+    ignored = NoiseFilter(cfg.noise).identifier_hashes(repo.identifier_key(pid))
+    return build_signals(a, b, sightings, (*side_a, *side_b), cfg.signals.mass_assignment_fields, ignored)
 
 
 @app.command("signals")

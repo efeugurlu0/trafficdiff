@@ -307,12 +307,15 @@ def _ok(status: int) -> bool:
     return 200 <= status < 300
 
 
-def identifier_overlap(sightings: Iterable[Sighting], role_a: str, role_b: str) -> list[IdentifierOverlap]:
+def identifier_overlap(
+    sightings: Iterable[Sighting], role_a: str, role_b: str, ignored: frozenset[str] = frozenset()
+) -> list[IdentifierOverlap]:
+    """Identifiers in a Role A 2xx that also appear in a Role B 2xx; `ignored` = suppressed hashes."""
     a_eps: dict[tuple[str, str], set[str]] = defaultdict(set)
     b_eps: dict[tuple[str, str], set[str]] = defaultdict(set)
     b_paths: dict[tuple[str, str], set[str]] = defaultdict(set)
     for s in sightings:
-        if not _ok(s.status_code):
+        if not _ok(s.status_code) or s.id_hash in ignored:
             continue
         key = (s.kind, s.id_hash)
         if s.role == role_a:
@@ -386,10 +389,11 @@ def build_signals(
     sightings: Iterable[Sighting],
     exchanges: Iterable[Any],
     fields: Iterable[str] = DEFAULT_MASS_ASSIGNMENT_FIELDS,
+    ignored_hashes: frozenset[str] = frozenset(),
 ) -> ReviewSignals:
     return ReviewSignals(
         role_a, role_b,
-        tuple(identifier_overlap(sightings, role_a, role_b)),
+        tuple(identifier_overlap(sightings, role_a, role_b, ignored_hashes)),
         tuple(mass_assignment_candidates(exchanges, fields)),
     )
 

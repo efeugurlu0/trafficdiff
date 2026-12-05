@@ -122,6 +122,50 @@ class SignalsConfig(_Strict):
         return value
 
 
+class NoiseConfig(_Strict):
+    """Optional noise suppression (all empty by default = nothing suppressed).
+
+    - ignore_paths: request path patterns to exclude (glob, or regex with a `re:` prefix),
+      e.g. `/static/*`, `*.png`, `re:^/api/v[0-9]+/telemetry`.
+    - ignore_json_paths: JSON paths ignored by the structural diff, with descendants,
+      e.g. `meta.timestamp`, `*.requestId`, `items[].etag` (leading `$.` optional).
+    - ignore_identifiers: known legitimate shared IDs (shared tenant/org IDs). They stay in
+      this local file only: matching uses the per-project HMAC key, so SQLite never sees them.
+    """
+
+    ignore_paths: list[str] = []
+    ignore_json_paths: list[str] = []
+    ignore_identifiers: list[str] = []
+
+    @field_validator("ignore_paths")
+    @classmethod
+    def _paths(cls, value: list[str]) -> list[str]:
+        for pattern in value:
+            if not pattern.strip():
+                raise ValueError("ignore_paths entries must not be empty")
+            if pattern.startswith("re:"):
+                try:
+                    re.compile(pattern[3:])
+                except re.error as exc:
+                    raise ValueError(f"invalid ignore_paths regex {pattern!r}: {exc}") from None
+        return value
+
+    @field_validator("ignore_json_paths")
+    @classmethod
+    def _json_paths(cls, value: list[str]) -> list[str]:
+        if any(not p.strip() or p.strip() in ("$", "$.", "*") for p in value):
+            raise ValueError("ignore_json_paths entries must name a key path (not empty, `$` or `*`)")
+        return value
+
+    @field_validator("ignore_identifiers")
+    @classmethod
+    def _identifiers(cls, value: list[str]) -> list[str]:
+        out = [v.strip() for v in value]
+        if any(not v for v in out):
+            raise ValueError("ignore_identifiers entries must not be empty")
+        return list(dict.fromkeys(out))
+
+
 class StorageConfig(_Strict):
     db_path: str = ".trafficdiff/trafficdiff.db"
 
@@ -133,6 +177,7 @@ class AppConfig(_Strict):
     export: ExportConfig = ExportConfig()
     storage: StorageConfig = StorageConfig()
     signals: SignalsConfig = SignalsConfig()
+    noise: NoiseConfig = NoiseConfig()
 
 
 def load_config(path: str | Path) -> AppConfig:
