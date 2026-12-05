@@ -284,3 +284,38 @@ def test_cli_export_with_roles(ws: Path) -> None:
     _run("export", "-p", "n", "-f", "json", "-o", "x.json", "--roles", "all", "--no-matrix")
     assert "boundary_matrix" not in json.loads((ws / "x.json").read_text())
     assert _run("export", "-p", "n", "--roles", "admin").exit_code == EXIT_USAGE
+
+
+def test_cli_export_defaults_to_n_role_matrix(ws: Path) -> None:
+    assert _run("export", "-p", "n", "-f", "json", "-o", "d.json", "--budget", "40000").exit_code == EXIT_OK
+    bm = json.loads((ws / "d.json").read_text())["boundary_matrix"]
+    assert bm["roles"] == ["admin", "guest", "member", "unauth"] and bm["resources"]
+    # a diff on two of the four roles does not shrink the default to that pair
+    assert _run("diff", "-p", "n", "--a", "admin", "--b", "member").exit_code == EXIT_OK
+    _run("export", "-p", "n", "-f", "json", "-o", "e.json")
+    assert json.loads((ws / "e.json").read_text())["boundary_matrix"]["roles"] == [
+        "admin", "guest", "member", "unauth"]
+    # explicit pair keeps the two-role layout; --roles still filters
+    _run("export", "-p", "n", "-f", "json", "-o", "p.json", "--a", "admin", "--b", "member")
+    assert json.loads((ws / "p.json").read_text())["boundary_matrix"]["role_a"] == "admin"
+    _run("export", "-p", "n", "-f", "json", "-o", "f.json", "--roles", "admin,unauth")
+    assert json.loads((ws / "f.json").read_text())["boundary_matrix"]["roles"] == ["admin", "unauth"]
+    md = _run("export", "-p", "n", "-f", "md", "-o", "d.md")
+    assert md.exit_code == EXIT_OK and "(4 auth contexts)" in (ws / "d.md").read_text()
+
+
+def test_cli_export_two_role_project_keeps_legacy_layout(ws: Path) -> None:
+    assert _run("init", "two").exit_code == EXIT_OK
+    _run("import", "admin.har", "-p", "two", "-l", "A")
+    _run("import", "member.har", "-p", "two", "-l", "B")
+    _run("diff", "-p", "two", "--a", "A", "--b", "B")
+    _run("export", "-p", "two", "-f", "json", "-o", "t.json")
+    bm = json.loads((ws / "t.json").read_text())["boundary_matrix"]
+    assert bm["role_a"] == "A" and bm["role_b"] == "B" and "roles" not in bm
+
+
+def test_cli_export_single_role_project_has_no_matrix(ws: Path) -> None:
+    assert _run("init", "solo").exit_code == EXIT_OK
+    _run("import", "admin.har", "-p", "solo", "-l", "admin")
+    _run("export", "-p", "solo", "-f", "json", "-o", "s.json")
+    assert "boundary_matrix" not in json.loads((ws / "s.json").read_text())

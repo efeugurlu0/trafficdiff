@@ -474,6 +474,24 @@ def _export_matrix(
     return build_matrix(side_a, side_b, *pair)
 
 
+def _default_export_matrix(
+    cfg: AppConfig, repo: Repository, pid: int, project: str, rows: list[AnomalyRow], a: str | None, b: str | None
+) -> BoundaryMatrix | RoleMatrix | None:
+    """Export matrix without --roles.
+
+    Explicit --a/--b, or a project whose only two roles are the pair recorded by
+    `diff`: the two-role layout (unchanged from v0.2/v0.3). Otherwise the N-role
+    matrix over every role label in the database.
+    """
+    if a is not None and b is not None:
+        return _export_matrix(cfg, repo, pid, rows, a, b)
+    pair = _export_pair(rows, None, None)
+    known = repo.list_roles(pid)
+    if pair is not None and sorted(pair) == known:
+        return _export_matrix(cfg, repo, pid, rows, None, None)
+    return _role_matrix(cfg, repo, pid, project, None, strict=False)
+
+
 # --- signals ---------------------------------------------------------------------------------
 
 def _signals(
@@ -566,7 +584,7 @@ def export(
         if with_matrix and roles is not None:
             bm = _role_matrix(cfg, repo, pid, project, _parse_roles(roles), strict=False)
         elif with_matrix:
-            bm = _export_matrix(cfg, repo, pid, rows, a, b)
+            bm = _default_export_matrix(cfg, repo, pid, project, rows, a, b)
         pair = _export_pair(rows, a, b) if with_signals else None
         sig = _signals(cfg, repo, pid, *pair) if pair is not None else None
     try:

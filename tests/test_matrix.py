@@ -271,9 +271,9 @@ def test_export_default_includes_matrix_from_diff_roles(ws: Path) -> None:
 def test_export_no_matrix_and_explicit_labels(ws: Path) -> None:
     runner.invoke(app, ["export", "-p", "demo", "-f", "json", "-o", "n.json", "--no-matrix"])
     assert "boundary_matrix" not in json.loads((ws / "n.json").read_text())
-    # no diff recorded yet: labels cannot be inferred, explicit ones work
+    # no diff recorded yet: the default is the N-role matrix over every role in the database
     runner.invoke(app, ["export", "-p", "demo", "-f", "json", "-o", "i.json"])
-    assert "boundary_matrix" not in json.loads((ws / "i.json").read_text())
+    assert json.loads((ws / "i.json").read_text())["boundary_matrix"]["roles"] == ["A", "B"]
     r = runner.invoke(app, ["export", "-p", "demo", "-f", "md", "-o", "e.md", "--a", "A", "--b", "B"])
     assert r.exit_code == EXIT_OK and "## Authorization boundary matrix" in (ws / "e.md").read_text()
     assert runner.invoke(app, ["export", "-p", "demo", "--a", "A"]).exit_code == EXIT_USAGE
