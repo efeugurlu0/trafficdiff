@@ -354,6 +354,59 @@ class ReplayConfig(_Strict):
 _SECRETISH = ("auth", "token", "secret", "session", "cookie", "password", "apikey", "csrf", "xsrf", "credential")
 
 
+_DENY_WORD_RE = re.compile(r"^[a-z][a-z0-9-]{2,31}$")
+
+
+def _path_prefixes(value: list[str], what: str) -> list[str]:
+    out: list[str] = []
+    for raw in value:
+        p = raw.strip()
+        if not p.startswith("/") or any(c in p for c in "?#*\\ \r\n\x00") or len(p) > 512:
+            raise ValueError(f"{what} entry {raw!r} must be a plain path prefix such as /app")
+        out.append(p.rstrip("/") or "/")
+    return out
+
+
+class CaptureConfig(_Strict):
+    """v1.1 browser capture defaults (`trafficdiff capture`); CLI flags override them."""
+
+    max_pages: int = Field(default=50, ge=1, le=1000)
+    max_depth: int = Field(default=3, ge=0, le=10)
+    max_requests: int = Field(default=500, ge=1, le=10000)
+    max_duration: int = Field(default=600, ge=10, le=3600)   # seconds, manual login excluded
+    samples_per_route: int = Field(default=1, ge=1, le=5)
+    navigation_timeout: int = Field(default=30, ge=5, le=120)  # seconds per page load
+    deny_words: list[str] = []    # added to the built-in denylist (which cannot be shrunk)
+    allow_paths: list[str] = []   # navigation path prefixes (empty = the whole start origin)
+    deny_paths: list[str] = []    # never navigated, even when under allow_paths
+    login_hosts: list[str] = []   # extra hosts (e.g. an SSO provider) allowed during manual login only
+
+    @field_validator("deny_words")
+    @classmethod
+    def _words(cls, value: list[str]) -> list[str]:
+        out = [w.strip().lower() for w in value]
+        if not all(_DENY_WORD_RE.match(w) for w in out):
+            raise ValueError("deny_words entries must be 3-32 chars: letters, digits and '-'")
+        return out
+
+    @field_validator("allow_paths")
+    @classmethod
+    def _allow(cls, value: list[str]) -> list[str]:
+        return _path_prefixes(value, "allow_paths")
+
+    @field_validator("deny_paths")
+    @classmethod
+    def _deny(cls, value: list[str]) -> list[str]:
+        return _path_prefixes(value, "deny_paths")
+
+    @field_validator("login_hosts")
+    @classmethod
+    def _login_hosts(cls, value: list[str]) -> list[str]:
+        if not value:
+            return value
+        return ScopeConfig(allowed_hosts=value).allowed_hosts
+
+
 class StorageConfig(_Strict):
     db_path: str = ".trafficdiff/trafficdiff.db"
 
@@ -368,6 +421,7 @@ class AppConfig(_Strict):
     noise: NoiseConfig = NoiseConfig()
     review: ReviewConfig = ReviewConfig()
     replay: ReplayConfig = ReplayConfig()
+    capture: CaptureConfig = CaptureConfig()
 
 
 def load_config(path: str | Path) -> AppConfig:
