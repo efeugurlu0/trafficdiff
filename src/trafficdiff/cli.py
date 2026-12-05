@@ -37,8 +37,11 @@ from trafficdiff.identity import concrete_resource_hash, graphql_variables
 from trafficdiff.importer import FORMATS, CapturedExchange, CaptureImportError, import_capture
 from trafficdiff.inventory import EndpointKey, endpoint_key, graphql_operation
 from trafficdiff.matrix import BoundaryMatrix, build_matrix, render_matrix_json, render_matrix_md, summarize
+from trafficdiff.jwtmeta import extract_jwt_metadata
 from trafficdiff.noise import NoiseFilter
+from trafficdiff.observations import CREDENTIAL_HEADERS, passive_observations
 from trafficdiff.normalizer import Normalizer
+from trafficdiff.priority import PRIORITY_NOTE, rank
 from trafficdiff.redactor import Redactor
 from trafficdiff.signals import (
     WRITE_METHODS,
@@ -183,7 +186,9 @@ def import_cmd(
                 # identifier values are hashed in memory before redaction; raw values never persist
                 ids = hashed_sightings(id_key, extract_identifiers(
                     raw.response_body, markers, redactor.is_sensitive_key))
+                jwt_meta = extract_jwt_metadata(raw)  # structure only (alg, kid presence, claim key names)
                 ex = _annotate(redactor.redact_exchange(raw), id_key)  # Phase A before persistence
+                ex = ex.model_copy(update={"jwt_metadata": jwt_meta})
                 k = endpoint_key(ex)
                 eid = repo.upsert_endpoint(pid, k.method, k.host, k.path_template, k.query_keys, k.content_type)
                 endpoints.add(eid)
@@ -271,16 +276,19 @@ def diff(
             EndpointKey(e.host, e.path_template, e.method, e.query_keys, e.content_type): e.id
             for e in repo.list_endpoints(pid)
         }
-        report = record_diffs(repo, pid, diffs, a, b, evidence=evidence, endpoint_ids=ids)
+        report = record_diffs(repo, pid, diffs, a, b, evidence=evidence, endpoint_ids=ids,
+                              sensitive_fields=cfg.review.sensitive_fields)
         sig = _signals(cfg, repo, pid, a, b, (side_a, side_b))
     structural = sum(1 for d in diffs if d.classification == "structural_anomaly")
-    for row in report.rows:
-        typer.echo(f"{row.signature_id}  {row.classification:<25} {row.confidence:<6} "
-                   f"x{row.occurrence_count}  {row.method} {row.endpoint_template}")
+    for row in sorted(report.rows, key=lambda r: rank(r.review_priority or "R3")):
+        typer.echo(f"{row.signature_id}  {row.review_priority or '-'}  {row.classification:<25} "
+                   f"{row.confidence:<6} x{row.occurrence_count}  {row.method} {row.endpoint_template}")
     typer.echo(
         f"{len(diffs)} findings ({structural} structural, {len(diffs) - structural} informational); "
         f"{report.new} new, {report.repeated} repeated"
     )
+    if report.rows:
+        typer.echo(PRIORITY_NOTE)
     typer.echo(f"review signals: {summarize_signals(sig) or 'none'} (details: trafficdiff signals)")
 
 
@@ -384,7 +392,12 @@ def _signals(
         for s in repo.list_sightings(pid) if s.capture_id in labels
     ]
     ignored = NoiseFilter(cfg.noise).identifier_hashes(repo.identifier_key(pid))
-    return build_signals(a, b, sightings, (*side_a, *side_b), cfg.signals.mass_assignment_fields, ignored)
+    observations = passive_observations(
+        {a: side_a, b: side_b}, cfg.review.unauthenticated_roles,
+        CREDENTIAL_HEADERS | {h.lower() for h in cfg.redaction.sensitive_headers},
+    )
+    return build_signals(a, b, sightings, (*side_a, *side_b), cfg.signals.mass_assignment_fields, ignored,
+                         observations)
 
 
 @app.command("signals")
@@ -396,7 +409,7 @@ def signals_cmd(
     fmt: Annotated[str, typer.Option("--format", "-f", help="md or json.")] = "md",
     output: Annotated[Path | None, typer.Option("--output", "-o", help="Write to file instead of stdout.")] = None,
 ) -> None:
-    """Passive review signals: cross-role identifier overlap and mass-assignment surface (no requests sent)."""
+    """Passive review signals: identifier overlap, mass-assignment surface, passive_security_observation."""
     cfg = _config(ctx)
     if a == b:
         _fail("--a and --b must be different labels", EXIT_USAGE)
@@ -415,6 +428,8 @@ def signals_cmd(
     except OSError as exc:
         _fail(f"cannot write {output}: {exc}")
     typer.echo(f"wrote {path} ({summarize_signals(sig) or 'no signals'})")
+    if len(sig):
+        typer.echo(PRIORITY_NOTE)
 
 
 # --- export ----------------------------------------------------------------------------------
@@ -493,11 +508,13 @@ def list_cmd(
     cfg = _config(ctx)
     with _repo(cfg) as repo:
         rows = repo.list_anomalies(repo.require_project(project), include_reviewed=not unreviewed)
-    for r in rows:
+    for r in sorted(rows, key=lambda x: rank(x.review_priority or "R3")):
         flag = "reviewed" if r.reviewed else "open"
-        typer.echo(f"{r.signature_id}  {flag:<8} {r.classification:<25} {r.confidence:<6} "
-                   f"x{r.occurrence_count}  {r.method} {r.endpoint_template}")
+        typer.echo(f"{r.signature_id}  {flag:<8} {r.review_priority or '-'}  {r.classification:<25} "
+                   f"{r.confidence:<6} x{r.occurrence_count}  {r.method} {r.endpoint_template}")
     typer.echo(f"{len(rows)} findings")
+    if rows:
+        typer.echo(PRIORITY_NOTE)
 
 
 if __name__ == "__main__":  # pragma: no cover

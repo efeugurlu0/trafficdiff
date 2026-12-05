@@ -131,6 +131,15 @@ def _b64_decode(token: str) -> str | None:
     return text
 
 
+# Standard headers whose name matches a sensitive key word but whose value is a
+# plain boolean flag (kept so CORS can be observed); any other value is redacted.
+BOOLEAN_FLAG_HEADERS = frozenset({"access-control-allow-credentials"})
+
+
+def _boolean_flag_header(name: str, value: str) -> bool:
+    return name.lower() in BOOLEAN_FLAG_HEADERS and value.strip().lower() in ("true", "false")
+
+
 class Redactor:
     """Applies `redaction.placeholder_order.phase_a_redactor` in order."""
 
@@ -170,7 +179,8 @@ class Redactor:
     def _step_sensitive_headers(self, ex: CapturedExchange) -> CapturedExchange:
         def fix(headers: tuple[Header, ...]) -> tuple[Header, ...]:
             return tuple(
-                (n, REDACTED) if n.lower() != "set-cookie" and self.is_sensitive_header(n) else (n, v)
+                (n, REDACTED) if n.lower() != "set-cookie" and self.is_sensitive_header(n)
+                and not _boolean_flag_header(n, v) else (n, v)
                 for n, v in headers
             )
 

@@ -18,8 +18,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from trafficdiff.config import DEFAULT_SENSITIVE_FIELDS
 from trafficdiff.differ import DiffableExchange, EndpointDiff
 from trafficdiff.inventory import EndpointKey
+from trafficdiff.priority import finding_priority, normalized_fields
 from trafficdiff.redactor import EMAIL, EMAIL_RE, JWT, JWT_RE
 from trafficdiff.storage import AnomalyIn, AnomalyRow, Repository
 
@@ -81,7 +83,12 @@ def to_anomaly(
     role_b: str,
     redacted_evidence: str = "",
     endpoint_id: int | None = None,
+    sensitive_fields: Iterable[str] = DEFAULT_SENSITIVE_FIELDS,
 ) -> AnomalyIn:
+    priority, _reason = finding_priority(
+        ((c.path, c.kind, c.structural) for c in diff.changes), diff.status_a, diff.status_b,
+        normalized_fields(sensitive_fields),
+    )
     return AnomalyIn(
         signature_id=signature_of(diff),
         method=diff.method.upper(),
@@ -96,6 +103,7 @@ def to_anomaly(
         redacted_evidence=redacted_evidence,
         limitations=LIMITATIONS[diff.classification],
         endpoint_id=endpoint_id,
+        review_priority=priority,
     )
 
 
@@ -135,12 +143,14 @@ def record_diffs(
     evidence: Mapping[EndpointKey, str] | None = None,
     endpoint_ids: Mapping[EndpointKey, int] | None = None,
     now: str | None = None,
+    sensitive_fields: Iterable[str] = DEFAULT_SENSITIVE_FIELDS,
 ) -> DedupReport:
-    """Convert differ output to anomalies and dedup-upsert them in one pass."""
+    """Convert differ output to anomalies (with Review Priority) and dedup-upsert them in one pass."""
     ev, ids = evidence or {}, endpoint_ids or {}
+    fields = tuple(sensitive_fields)
     return record_findings(
         repo,
         project_id,
-        (to_anomaly(d, role_a, role_b, ev.get(d.key, ""), ids.get(d.key)) for d in diffs),
+        (to_anomaly(d, role_a, role_b, ev.get(d.key, ""), ids.get(d.key), fields) for d in diffs),
         now=now,
     )

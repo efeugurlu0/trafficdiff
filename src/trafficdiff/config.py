@@ -166,6 +166,34 @@ class NoiseConfig(_Strict):
         return list(dict.fromkeys(out))
 
 
+DEFAULT_UNAUTHENTICATED_ROLES: tuple[str, ...] = (
+    "unauth", "unauthenticated", "anonymous", "anon", "public", "logged-out", "noauth", "none",
+)
+DEFAULT_SENSITIVE_FIELDS: tuple[str, ...] = (
+    "email", "phone", "ssn", "password", "passwordHash", "address", "dob", "birthDate", "salary", "iban",
+    "cardNumber", "creditCard", "apiKey", "secret", "token", "role", "roles", "isAdmin", "permissions",
+    "balance", "tenantId", "ownerId",
+)
+
+
+class ReviewConfig(_Strict):
+    """Inputs for deterministic Review Priority (R0-R3): analyst ordering, never severity."""
+
+    # Role labels that mean "no credentials" (case-insensitive): a 2xx for one of
+    # these next to a 2xx for another auth context is R0.
+    unauthenticated_roles: list[str] = list(DEFAULT_UNAUTHENTICATED_ROLES)
+    # Response field names (case and separators ignored) whose presence differs
+    # between auth contexts on same-status 2xx responses -> R0.
+    sensitive_fields: list[str] = list(DEFAULT_SENSITIVE_FIELDS)
+
+    @field_validator("unauthenticated_roles", "sensitive_fields")
+    @classmethod
+    def _non_empty(cls, value: list[str]) -> list[str]:
+        if not all(re.sub(r"[^a-z0-9]", "", f.lower()) for f in value):
+            raise ValueError("entries must contain letters or digits")
+        return value
+
+
 class StorageConfig(_Strict):
     db_path: str = ".trafficdiff/trafficdiff.db"
 
@@ -178,6 +206,7 @@ class AppConfig(_Strict):
     storage: StorageConfig = StorageConfig()
     signals: SignalsConfig = SignalsConfig()
     noise: NoiseConfig = NoiseConfig()
+    review: ReviewConfig = ReviewConfig()
 
 
 def load_config(path: str | Path) -> AppConfig:

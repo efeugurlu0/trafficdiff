@@ -1,8 +1,8 @@
 """Module 9 — exporter: priority-based budget truncation + Markdown/JSON writers.
 
 SPEC 3.7:
-- Each record has exactly: signature_id, endpoint, classification, confidence,
-  occurrence_count, diff_summary, redacted_evidence, limitations.
+- Each record has exactly: signature_id, review_priority, endpoint, classification,
+  confidence, occurrence_count, diff_summary, redacted_evidence, limitations.
 - Classification is only `informational_observation` | `structural_anomaly`.
 - Over the per-item budget (default 1,500 chars) or the total `--budget`, text is
   shortened in this order: redacted_evidence, then diff_summary, then limitations,
@@ -12,8 +12,10 @@ SPEC 3.7:
   its minimum, whole lowest-priority records are omitted and counted in `omitted`.
 - Reviewed records are skipped unless `include_reviewed`.
 
-Output is deterministic: no timestamps, stable record order (structural first,
-then confidence, then occurrence_count desc, then signature_id).
+Output is deterministic: no timestamps, stable record order (Review Priority
+R0 -> R3, then structural first, then confidence, then occurrence_count desc,
+then signature_id). Every record carries `review_priority`; the report states
+that Review Priority orders analyst attention and is NOT a severity rating.
 
 Optional Authorization Boundary Matrix section (supporting observations, never
 findings): it may use at most `MATRIX_BUDGET_SHARE` of the total budget, so
@@ -38,7 +40,8 @@ from typing import Any, Literal
 from trafficdiff.matrix import BoundaryMatrix, keep_rows, render_matrix_md
 from trafficdiff.redactor import EMAIL, EMAIL_RE, JWT, JWT_RE
 from trafficdiff.signals import ReviewSignals, keep_signals, render_signals_md
-from trafficdiff.storage import AnomalyRow
+from trafficdiff.priority import PRIORITIES, PRIORITY_NOTE, rank
+from trafficdiff.storage import AnomalyRow, legacy_priority
 
 Format = Literal["md", "json"]
 Record = dict[str, Any]
@@ -46,7 +49,7 @@ Record = dict[str, Any]
 CLASSIFICATIONS = ("structural_anomaly", "informational_observation")
 CONFIDENCES = ("high", "medium", "low")
 FIELDS = (
-    "signature_id", "endpoint", "classification", "confidence", "occurrence_count",
+    "signature_id", "review_priority", "endpoint", "classification", "confidence", "occurrence_count",
     "diff_summary", "redacted_evidence", "limitations",
 )
 TRUNCATION_ORDER = ("redacted_evidence", "diff_summary", "limitations")
@@ -88,8 +91,12 @@ def to_record(row: AnomalyRow) -> Record:
         raise ExportError(f"invalid classification {row.classification!r}")
     if row.confidence not in CONFIDENCES:
         raise ExportError(f"invalid confidence {row.confidence!r}")
+    priority = row.review_priority or legacy_priority(row.classification)
+    if priority not in PRIORITIES:
+        raise ExportError(f"invalid review priority {priority!r}")
     return {
         "signature_id": row.signature_id,
+        "review_priority": priority,
         "endpoint": f"{row.method} {row.endpoint_template}",
         "classification": row.classification,
         "confidence": row.confidence,
@@ -100,8 +107,9 @@ def to_record(row: AnomalyRow) -> Record:
     }
 
 
-def _priority(r: Record) -> tuple[int, int, int, str]:
+def _priority(r: Record) -> tuple[int, int, int, int, str]:
     return (
+        rank(r["review_priority"]),
         CLASSIFICATIONS.index(r["classification"]),
         CONFIDENCES.index(r["confidence"]),
         -r["occurrence_count"],
@@ -182,6 +190,8 @@ def render_json(
     matrix: BoundaryMatrix | None = None, signals: ReviewSignals | None = None,
 ) -> str:
     doc: dict[str, Any] = {"project": project, "count": len(records), "omitted": omitted}
+    if records or matrix is not None or signals is not None:
+        doc["review_priority_note"] = PRIORITY_NOTE
     if endpoint_count is not None:
         doc["endpoint_count"] = endpoint_count
     doc["items"] = [{k: r[k] for k in FIELDS} for r in records]
@@ -208,6 +218,8 @@ def render_md(
     if omitted:
         meta += f", {omitted} omitted (budget)"
     lines += [meta, "", "Passive observations only; nothing here is a confirmed vulnerability.", ""]
+    if records or matrix is not None or signals is not None:
+        lines[-1:] = [f"Records are sorted by Review Priority (R0 first). {PRIORITY_NOTE}", ""]
     for r in records:
         ev = r["redacted_evidence"]
         fence = _fence(ev)
@@ -215,6 +227,7 @@ def render_md(
             f"## {r['endpoint']}",
             "",
             f"- signature_id: `{r['signature_id']}`",
+            f"- review_priority: {r['review_priority']}",
             f"- classification: {r['classification']}",
             f"- confidence: {r['confidence']}",
             f"- occurrence_count: {r['occurrence_count']}",

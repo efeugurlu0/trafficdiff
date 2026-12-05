@@ -40,6 +40,9 @@ from urllib.parse import parse_qsl
 from trafficdiff.config import DEFAULT_MASS_ASSIGNMENT_FIELDS
 from trafficdiff.inventory import GRAPHQL_SEPARATOR, ID_PLACEHOLDER, ExchangeLike, endpoint_key
 from trafficdiff.normalizer import HEX_RE, UUID_RE
+from trafficdiff.observations import NOTE as OBSERVATION_NOTE
+from trafficdiff.observations import PassiveObservation
+from trafficdiff.priority import PRIORITY_NOTE, R0, R1, R2, ReviewPriority, rank
 from trafficdiff.redactor import BOUNDARY_RE, EMAIL_RE, JWT_RE, PART_NAME_RE
 
 IdentifierKind = Literal["marker", "email", "uuid", "token"]
@@ -245,9 +248,12 @@ class IdentifierOverlap:
     b_endpoints: tuple[str, ...]
     b_paths: tuple[str, ...]
 
+    review_priority: ReviewPriority = R0  # 2xx identifier overlap across auth contexts
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "signal": "cross_role_identifier_overlap",
+            "review_priority": self.review_priority,
             "ref": self.ref,
             "kind": self.kind,
             "role_a_endpoints": list(self.a_endpoints),
@@ -264,9 +270,15 @@ class MassAssignmentCandidate:
     write_endpoints: tuple[str, ...]
     sent_in_write: bool
 
+    @property
+    def review_priority(self) -> ReviewPriority:
+        """R1: write surface not yet exercised for this field; R2: already sent in a write body."""
+        return R2 if self.sent_in_write else R1
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "signal": "mass_assignment_surface",
+            "review_priority": self.review_priority,
             "family": self.family,
             "field": self.field_path,
             "read_endpoints": list(self.read_endpoints),
@@ -282,17 +294,20 @@ class ReviewSignals:
     overlaps: tuple[IdentifierOverlap, ...] = ()
     mass_assignment: tuple[MassAssignmentCandidate, ...] = ()
     omitted: int = 0  # items dropped to fit an export budget
+    observations: tuple[PassiveObservation, ...] = ()
 
     def __len__(self) -> int:
-        return len(self.overlaps) + len(self.mass_assignment)
+        return len(self.overlaps) + len(self.mass_assignment) + len(self.observations)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "role_a": self.role_a,
             "role_b": self.role_b,
             "note": NOTE,
+            "review_priority_note": PRIORITY_NOTE,
             "cross_role_identifier_overlap": [o.to_dict() for o in self.overlaps],
             "mass_assignment_surface": [c.to_dict() for c in self.mass_assignment],
+            "passive_security_observations": [o.to_dict() for o in self.observations],
             "omitted": self.omitted,
         }
 
@@ -380,7 +395,7 @@ def mass_assignment_candidates(
         for family, paths in reads.items() if family in write_eps
         for path, eps in paths.items()
     ]
-    return sorted(out, key=lambda c: (c.sent_in_write, c.family, c.field_path))
+    return sorted(out, key=lambda c: (rank(c.review_priority), c.family, c.field_path))
 
 
 def build_signals(
@@ -390,24 +405,28 @@ def build_signals(
     exchanges: Iterable[Any],
     fields: Iterable[str] = DEFAULT_MASS_ASSIGNMENT_FIELDS,
     ignored_hashes: frozenset[str] = frozenset(),
+    observations: Iterable[PassiveObservation] = (),
 ) -> ReviewSignals:
     return ReviewSignals(
         role_a, role_b,
         tuple(identifier_overlap(sightings, role_a, role_b, ignored_hashes)),
         tuple(mass_assignment_candidates(exchanges, fields)),
+        observations=tuple(sorted(observations, key=lambda o: rank(o.review_priority))),
     )
 
 
 def keep_signals(signals: ReviewSignals, n: int) -> ReviewSignals:
-    """Keep the first n items (overlaps, then candidates not yet seen in writes, then the rest)."""
+    """Keep the n highest Review Priority items (R0 -> R3; ties: overlaps, mass assignment,
+    passive observations, then list order). Lists keep their own order."""
     total = len(signals)
     if n >= total:
         return signals
-    n = max(0, n)
-    overlaps = signals.overlaps[:n]
-    mass = signals.mass_assignment[:max(0, n - len(overlaps))]
-    return ReviewSignals(signals.role_a, signals.role_b, overlaps, mass,
-                         signals.omitted + total - len(overlaps) - len(mass))
+    groups: tuple[Sequence[Any], ...] = (signals.overlaps, signals.mass_assignment, signals.observations)
+    ranked = sorted((rank(item.review_priority), g, i) for g, items in enumerate(groups) for i, item in enumerate(items))
+    keep = {(g, i) for _, g, i in ranked[:max(0, n)]}
+    kept = [tuple(item for i, item in enumerate(items) if (g, i) in keep) for g, items in enumerate(groups)]
+    return ReviewSignals(signals.role_a, signals.role_b, kept[0], kept[1],
+                         signals.omitted + total - len(keep), observations=kept[2])
 
 
 # --- rendering -------------------------------------------------------------------------------
@@ -428,25 +447,36 @@ def render_signals_md(signals: ReviewSignals, heading: str = "#") -> str:
         "",
         f"Role A = `{_cell(signals.role_a)}`, Role B = `{_cell(signals.role_b)}`. {NOTE}",
         "",
+        PRIORITY_NOTE,
+        "",
         f"{heading}# Cross-role identifier overlap",
         "",
         OVERLAP_NOTE,
         "",
     ]
     if signals.overlaps:
-        lines += ["| Ref | Kind | Role A endpoints | Role B endpoints | Role B paths |", "|---|---|---|---|---|"]
+        lines += ["| Priority | Ref | Kind | Role A endpoints | Role B endpoints | Role B paths |",
+                  "|---|---|---|---|---|---|"]
         for o in signals.overlaps:
             lines.append("| " + " | ".join(_cell(v) for v in (
-                o.ref, o.kind, _list(o.a_endpoints), _list(o.b_endpoints), _list(o.b_paths))) + " |")
+                o.review_priority, o.ref, o.kind, _list(o.a_endpoints), _list(o.b_endpoints), _list(o.b_paths))) + " |")
     else:
         lines.append("None observed.")
     lines += ["", f"{heading}# Mass assignment surface", "", MASS_NOTE, ""]
     if signals.mass_assignment:
-        lines += ["| Family | Field | Read by | Writes | Seen in write body |", "|---|---|---|---|---|"]
+        lines += ["| Priority | Family | Field | Read by | Writes | Seen in write body |", "|---|---|---|---|---|---|"]
         for c in signals.mass_assignment:
             lines.append("| " + " | ".join(_cell(v) for v in (
-                c.family, c.field_path, _list(c.read_endpoints), _list(c.write_endpoints),
+                c.review_priority, c.family, c.field_path, _list(c.read_endpoints), _list(c.write_endpoints),
                 "yes" if c.sent_in_write else "no")) + " |")
+    else:
+        lines.append("None observed.")
+    lines += ["", f"{heading}# Passive security observations", "", OBSERVATION_NOTE, ""]
+    if signals.observations:
+        lines += ["| Priority | Check | Endpoint / location | Auth contexts | Detail |", "|---|---|---|---|---|"]
+        for p in signals.observations:
+            lines.append("| " + " | ".join(_cell(v) for v in (
+                p.review_priority, p.check, p.endpoint, _list(p.contexts, 6), p.detail)) + " |")
     else:
         lines.append("None observed.")
     if signals.omitted:
@@ -464,4 +494,6 @@ def summarize_signals(signals: ReviewSignals) -> str:
         parts.append(f"{len(signals.overlaps)} identifier overlap")
     if signals.mass_assignment:
         parts.append(f"{len(signals.mass_assignment)} mass-assignment candidates")
+    if signals.observations:
+        parts.append(f"{len(signals.observations)} passive security observations")
     return ", ".join(parts)
