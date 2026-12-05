@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -80,6 +82,31 @@ CREATE INDEX IF NOT EXISTS idx_captures_role ON captures(project_id, role_label)
 CREATE INDEX IF NOT EXISTS idx_anomalies_review ON anomalies(project_id, reviewed);
 """
 
+# Additive, idempotent extensions applied on every connect (schema stays v1:
+# new nullable/defaulted columns and new tables only, no data rewrite).
+_V1_EXTENSION_COLUMNS = (
+    ("captures", "graphql_operation", "TEXT"),
+    ("captures", "request_key_paths", "TEXT NOT NULL DEFAULT '[]'"),
+)
+_V1_EXTENSION_TABLES = """
+CREATE TABLE IF NOT EXISTS identifier_sightings (
+  id         INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  capture_id INTEGER NOT NULL REFERENCES captures(id) ON DELETE CASCADE,
+  kind       TEXT NOT NULL CHECK (kind IN ('marker','email','uuid','token')),
+  id_hash    TEXT NOT NULL,
+  json_path  TEXT NOT NULL,
+  UNIQUE(capture_id, kind, id_hash, json_path)
+);
+
+CREATE TABLE IF NOT EXISTS project_keys (
+  project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  hmac_key   BLOB NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sightings_hash ON identifier_sightings(project_id, id_hash);
+"""
+
 Header = tuple[str, str]
 
 
@@ -113,6 +140,8 @@ class CaptureIn:
     response_headers: tuple[Header, ...]
     response_mime: str
     response_body: str | None
+    graphql_operation: str | None = field(default=None, kw_only=True)
+    request_key_paths: tuple[str, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +164,18 @@ class EndpointRow:
     hit_count: int
     first_seen_at: str
     last_seen_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class SightingRow:
+    """A keyed hash of an identifier seen in a capture's response body (never the value)."""
+
+    capture_id: int
+    role_label: str
+    status_code: int
+    kind: str
+    id_hash: str
+    json_path: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +242,17 @@ def migrate(conn: sqlite3.Connection) -> None:
     if version == 0:
         conn.executescript(_SCHEMA_V1 + f"PRAGMA user_version = {SCHEMA_VERSION};")
         conn.execute("PRAGMA foreign_keys = ON;")  # executescript commits; keep FKs explicit
+    _ensure_extensions(conn)
+
+
+def _ensure_extensions(conn: sqlite3.Connection) -> None:
+    for table, column, ddl in _V1_EXTENSION_COLUMNS:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            with conn:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    conn.executescript(_V1_EXTENSION_TABLES)
+    conn.execute("PRAGMA foreign_keys = ON;")
 
 
 def _capture(row: sqlite3.Row) -> CaptureRow:
@@ -221,6 +273,8 @@ def _capture(row: sqlite3.Row) -> CaptureRow:
         response_mime=row["response_mime"],
         response_body=row["response_body"],
         imported_at=row["imported_at"],
+        graphql_operation=row["graphql_operation"],
+        request_key_paths=tuple(json.loads(row["request_key_paths"] or "[]")),
     )
 
 
@@ -334,8 +388,9 @@ class Repository:
                 """
                 INSERT INTO captures (project_id, endpoint_id, role_label, source_file, method, url,
                                       host, path, query_keys, status_code, request_headers,
-                                      response_headers, response_mime, response_body, imported_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      response_headers, response_mime, response_body, imported_at,
+                                      graphql_operation, request_key_paths)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project_id, endpoint_id, cap.role_label, cap.source_file, cap.method, cap.url,
@@ -343,6 +398,7 @@ class Repository:
                     json.dumps([list(h) for h in cap.request_headers]),
                     json.dumps([list(h) for h in cap.response_headers]),
                     cap.response_mime, cap.response_body, now or utc_now(),
+                    cap.graphql_operation, json.dumps(list(cap.request_key_paths)),
                 ),
             )
         return int(cur.lastrowid or 0)
@@ -358,6 +414,43 @@ class Repository:
             args.append(role_label)
         rows = self.conn.execute(sql + " ORDER BY id", args).fetchall()
         return [_capture(r) for r in rows]
+
+    # --- identifier sightings (keyed hashes only) ---------------------------
+    def identifier_key(self, project_id: int) -> bytes:
+        """Per-project random HMAC key for identifier hashing (created on first use)."""
+        row = self.conn.execute("SELECT hmac_key FROM project_keys WHERE project_id = ?", (project_id,)).fetchone()
+        if row is not None:
+            return bytes(row["hmac_key"])
+        key = secrets.token_bytes(32)
+        with self.conn:
+            self.conn.execute("INSERT INTO project_keys (project_id, hmac_key) VALUES (?, ?)", (project_id, key))
+        return key
+
+    def add_sightings(
+        self, project_id: int, capture_id: int, items: Iterable[tuple[str, str, str]]
+    ) -> int:
+        """Store (kind, id_hash, json_path) triples for a capture; duplicates are ignored."""
+        rows = [(project_id, capture_id, k, h, p) for k, h, p in items]
+        if not rows:
+            return 0
+        with self.conn:
+            cur = self.conn.executemany(
+                "INSERT OR IGNORE INTO identifier_sightings (project_id, capture_id, kind, id_hash, json_path) "
+                "VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+        return cur.rowcount
+
+    def list_sightings(self, project_id: int) -> list[SightingRow]:
+        rows = self.conn.execute(
+            """
+            SELECT s.capture_id, c.role_label, c.status_code, s.kind, s.id_hash, s.json_path
+            FROM identifier_sightings s JOIN captures c ON c.id = s.capture_id
+            WHERE s.project_id = ? ORDER BY s.id
+            """,
+            (project_id,),
+        ).fetchall()
+        return [SightingRow(*tuple(r)) for r in rows]
 
     # --- anomalies --------------------------------------------------------
     def upsert_anomaly(self, project_id: int, a: AnomalyIn, now: str | None = None) -> AnomalyRow:

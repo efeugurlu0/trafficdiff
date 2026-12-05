@@ -19,6 +19,12 @@ Optional Authorization Boundary Matrix section (supporting observations, never
 findings): it may use at most `MATRIX_BUDGET_SHARE` of the total budget, so
 findings always keep the rest. Rows that do not fit are dropped lowest
 observation priority first and counted in the section's `omitted`.
+
+Optional review signals section (identifier overlap, mass-assignment surface;
+also never findings): capped at `SIGNALS_BUDGET_SHARE` of the total budget, so
+matrix + signals together never take more than 40% and findings keep at least
+60%. Signals that do not fit are dropped lowest priority first and counted.
+An empty signals set adds nothing to the report.
 """
 
 from __future__ import annotations
@@ -31,6 +37,7 @@ from typing import Any, Literal
 
 from trafficdiff.matrix import BoundaryMatrix, keep_rows, render_matrix_md
 from trafficdiff.redactor import EMAIL, EMAIL_RE, JWT, JWT_RE
+from trafficdiff.signals import ReviewSignals, keep_signals, render_signals_md
 from trafficdiff.storage import AnomalyRow
 
 Format = Literal["md", "json"]
@@ -47,6 +54,7 @@ PROTECTED = frozenset(FIELDS) - frozenset(TRUNCATION_ORDER)
 DEFAULT_BUDGET = 8000
 DEFAULT_PER_ITEM_BUDGET = 1500
 MATRIX_BUDGET_SHARE = 0.25
+SIGNALS_BUDGET_SHARE = 0.15
 
 
 class ExportError(ValueError):
@@ -171,7 +179,7 @@ def fit_report(records: list[Record], budget: int, per_item_budget: int, render:
 
 def render_json(
     project: str, records: list[Record], omitted: int, endpoint_count: int | None,
-    matrix: BoundaryMatrix | None = None,
+    matrix: BoundaryMatrix | None = None, signals: ReviewSignals | None = None,
 ) -> str:
     doc: dict[str, Any] = {"project": project, "count": len(records), "omitted": omitted}
     if endpoint_count is not None:
@@ -179,6 +187,8 @@ def render_json(
     doc["items"] = [{k: r[k] for k in FIELDS} for r in records]
     if matrix is not None:
         doc["boundary_matrix"] = matrix.to_dict()
+    if signals is not None:
+        doc["review_signals"] = signals.to_dict()
     return json.dumps(doc, ensure_ascii=False, indent=1) + "\n"
 
 
@@ -189,7 +199,7 @@ def _fence(text: str) -> str:
 
 def render_md(
     project: str, records: list[Record], omitted: int, endpoint_count: int | None,
-    matrix: BoundaryMatrix | None = None,
+    matrix: BoundaryMatrix | None = None, signals: ReviewSignals | None = None,
 ) -> str:
     lines = [f"# TrafficDiff report: {project}", ""]
     meta = f"{len(records)} findings"
@@ -218,6 +228,8 @@ def render_md(
         ]
     if matrix is not None:
         lines.append(render_matrix_md(matrix, heading="##"))
+    if signals is not None:
+        lines.append(_guard(render_signals_md(signals, heading="##")))
     return "\n".join(lines)
 
 
@@ -230,6 +242,7 @@ def export_report(
     include_reviewed: bool = False,
     endpoint_count: int | None = None,
     matrix: BoundaryMatrix | None = None,
+    signals: ReviewSignals | None = None,
 ) -> str:
     if budget <= 0 or per_item_budget <= 0:
         raise ExportError("budgets must be positive")
@@ -242,8 +255,18 @@ def export_report(
             lambda m: len(base(project, [], 0, endpoint_count, m)) - len(base(project, [], 0, endpoint_count)),
         )
 
+    if signals is not None and len(signals):
+        fitted = matrix
+        signals = fit_signals(
+            signals, int(budget * SIGNALS_BUDGET_SHARE),
+            lambda sg: len(base(project, [], 0, endpoint_count, fitted, sg))
+            - len(base(project, [], 0, endpoint_count, fitted)),
+        )
+    else:
+        signals = None
+
     def render(recs: list[Record], omitted: int) -> str:
-        return base(project, recs, omitted, endpoint_count, matrix)
+        return base(project, recs, omitted, endpoint_count, matrix, signals)
 
     return fit_report(build_records(rows, include_reviewed), budget, min(per_item_budget, budget), render)
 
@@ -262,6 +285,22 @@ def fit_matrix(
         else:
             hi = mid - 1
     return keep_rows(matrix, lo)
+
+
+def fit_signals(
+    signals: ReviewSignals, cap: int, size: Callable[[ReviewSignals], int]
+) -> ReviewSignals | None:
+    """Largest signal prefix (by priority) whose section fits `cap` chars; None if none fits."""
+    if size(keep_signals(signals, 0)) > cap:
+        return None
+    lo, hi = 0, len(signals)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if size(keep_signals(signals, mid)) <= cap:
+            lo = mid
+        else:
+            hi = mid - 1
+    return keep_signals(signals, lo)
 
 
 def write_report(text: str, path: str | Path) -> Path:

@@ -35,3 +35,9 @@ export:
 storage:
   db_path: .trafficdiff/trafficdiff.db
   # schema versioned via PRAGMA user_version = 1
+
+signals:
+  # Optional literal canary strings planted in Role A data (min 4 chars); only keyed hashes are stored
+  identifier_markers: []
+  # Sensitive-looking response fields for the mass-assignment surface indicator
+  mass_assignment_fields: [role, roles, isAdmin, is_admin, permissions, plan, tier, orgId, tenantId, ownerId, verified, balance, credits]

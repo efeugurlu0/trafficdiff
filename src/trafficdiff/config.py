@@ -91,6 +91,37 @@ class ExportConfig(_Strict):
         return self
 
 
+DEFAULT_MASS_ASSIGNMENT_FIELDS: tuple[str, ...] = (
+    "role", "roles", "isAdmin", "is_admin", "permissions", "plan", "tier",
+    "orgId", "tenantId", "ownerId", "verified", "balance", "credits",
+)
+
+
+class SignalsConfig(_Strict):
+    """Passive review signals (never findings)."""
+
+    # Literal canary strings planted in Role A data; matched case-sensitively, stored only as keyed hashes.
+    identifier_markers: list[str] = []
+    # Sensitive-looking response fields for the mass-assignment surface indicator
+    # (matched by key name, case and separators ignored: is_admin == isAdmin).
+    mass_assignment_fields: list[str] = list(DEFAULT_MASS_ASSIGNMENT_FIELDS)
+
+    @field_validator("identifier_markers")
+    @classmethod
+    def _markers(cls, value: list[str]) -> list[str]:
+        out = [m.strip() for m in value]
+        if any(len(m) < 4 for m in out):
+            raise ValueError("identifier_markers entries must be at least 4 characters")
+        return list(dict.fromkeys(out))
+
+    @field_validator("mass_assignment_fields")
+    @classmethod
+    def _fields(cls, value: list[str]) -> list[str]:
+        if not all(re.sub(r"[^a-z0-9]", "", f.lower()) for f in value):
+            raise ValueError("mass_assignment_fields entries must contain letters or digits")
+        return value
+
+
 class StorageConfig(_Strict):
     db_path: str = ".trafficdiff/trafficdiff.db"
 
@@ -101,6 +132,7 @@ class AppConfig(_Strict):
     normalization: NormalizationConfig = NormalizationConfig()
     export: ExportConfig = ExportConfig()
     storage: StorageConfig = StorageConfig()
+    signals: SignalsConfig = SignalsConfig()
 
 
 def load_config(path: str | Path) -> AppConfig:

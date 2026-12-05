@@ -1,12 +1,15 @@
 """Module 10 — cli: typer CLI wiring every module.
 
 Pipelines:
-  import:  importer (pure) -> redactor (Phase A) -> storage + inventory endpoints
-           (no raw secret is ever written to SQLite)
+  import:  importer (pure; HAR or Burp XML) -> identifier hashes (in memory)
+           -> redactor (Phase A) -> GraphQL operation + request key paths
+           -> storage + inventory endpoints (no raw secret is ever written to SQLite)
   diff:    storage -> normalizer (Phase B) -> differ -> dedup (evidence + upsert)
   matrix:  storage -> normalizer (Phase B) -> Authorization Boundary Matrix
            (neutral status observations per endpoint, never findings)
-  export:  storage -> exporter (budgeted md/json + compact matrix) -> file on disk
+  signals: storage -> normalizer (Phase B) -> passive review signals
+           (identifier overlap, mass-assignment surface; never findings)
+  export:  storage -> exporter (budgeted md/json + compact matrix + signals) -> file on disk
 
 Exit codes: 0 ok, 1 operational error (unknown project, bad HAR, nothing to
 diff, unknown signature), 2 usage or invalid config.
@@ -29,24 +32,36 @@ from trafficdiff.config import AppConfig, ConfigError, HostMatcher, load_config
 from trafficdiff.dedup import build_evidence, record_diffs
 from trafficdiff.differ import diff_roles
 from trafficdiff.exporter import ExportError, export_report, write_report
-from trafficdiff.importer import CapturedExchange, HarImportError, import_har
-from trafficdiff.inventory import EndpointKey, endpoint_key
+from trafficdiff.importer import FORMATS, CapturedExchange, CaptureImportError, import_capture
+from trafficdiff.inventory import EndpointKey, endpoint_key, graphql_operation
 from trafficdiff.matrix import BoundaryMatrix, build_matrix, render_matrix_json, render_matrix_md, summarize
 from trafficdiff.normalizer import Normalizer
 from trafficdiff.redactor import Redactor
+from trafficdiff.signals import (
+    WRITE_METHODS,
+    ReviewSignals,
+    Sighting,
+    body_key_paths,
+    build_signals,
+    endpoint_label,
+    extract_identifiers,
+    hashed_sightings,
+    render_signals_json,
+    render_signals_md,
+    summarize_signals,
+)
 from trafficdiff.storage import AnomalyRow, CaptureIn, CaptureRow, Repository, StorageError, connect
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE = 0, 1, 2
 
 app = typer.Typer(
     name="trafficdiff",
-    help="Passive, offline HAR analyzer and Role A vs Role B structural JSON differ.",
+    help="Passive, offline HAR / Burp XML analyzer and Role A vs Role B structural JSON differ.",
     no_args_is_help=True,
     add_completion=False,
     pretty_exceptions_enable=False,
 )
-import_app = typer.Typer(help="Import local capture files.", no_args_is_help=True)
-app.add_typer(import_app, name="import")
+LEGACY_FORMAT_WORDS = {"har": "har", "burp": "burp-xml", "burp-xml": "burp-xml"}
 
 
 @dataclass
@@ -123,37 +138,64 @@ def init(ctx: typer.Context, project_name: Annotated[str, typer.Argument(help="N
     typer.echo(f"initialized project {project_name!r} in {cfg.storage.db_path}")
 
 
-# --- import har ----------------------------------------------------------------------------
+# --- import ---------------------------------------------------------------------------------
 
-@import_app.command("har")
-def import_har_cmd(
+@app.command("import")
+def import_cmd(
     ctx: typer.Context,
-    file: Annotated[Path, typer.Argument(help="Local .har file.")],
+    files: Annotated[list[str], typer.Argument(
+        help="Local capture file(s): .har or Burp Suite XML (.xml). `import har FILE` also works.",
+        show_default=False)],
     project: ProjectOpt,
     label: Annotated[str, typer.Option("--label", "-l", help="Role label, e.g. A or B.")],
+    fmt: Annotated[str, typer.Option(
+        "--format", "-f", help="auto (by extension, then content), har or burp-xml.")] = "auto",
 ) -> None:
-    """Import a HAR file: scope filter -> Phase A redaction -> SQLite."""
+    """Import HAR / Burp XML files: scope filter -> Phase A redaction -> SQLite."""
     cfg = _config(ctx)
     if not label.strip():
         _fail("--label must not be empty", EXIT_USAGE)
+    if files and files[0] in LEGACY_FORMAT_WORDS and len(files) > 1 and not Path(files[0]).exists():
+        word = files.pop(0)
+        fmt = LEGACY_FORMAT_WORDS[word] if fmt == "auto" else fmt
+    if fmt not in ("auto", *FORMATS):
+        _fail(f"--format must be one of: auto, {', '.join(FORMATS)}", EXIT_USAGE)
+    matcher = HostMatcher(cfg.scope)
+    redactor = Redactor(cfg.redaction)
+    markers = cfg.signals.identifier_markers
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
-        try:
-            result = import_har(file, HostMatcher(cfg.scope))
-        except HarImportError as exc:
-            _fail(str(exc))
-        redacted = Redactor(cfg.redaction).redact_all(result.exchanges)  # before persistence
-        endpoints: set[int] = set()
-        for ex in redacted:
-            k = endpoint_key(ex)
-            eid = repo.upsert_endpoint(pid, k.method, k.host, k.path_template, k.query_keys, k.content_type)
-            endpoints.add(eid)
-            repo.add_capture(pid, _capture_in(ex, label, result.source_file), endpoint_id=eid)
-    typer.echo(
-        f"imported {len(redacted)} exchanges into {project!r} as {label!r} "
-        f"({len(endpoints)} endpoints; skipped {result.skipped_out_of_scope} out of scope, "
-        f"{result.skipped_invalid} invalid)"
-    )
+        id_key = repo.identifier_key(pid)
+        for file in files:
+            try:
+                result = import_capture(file, matcher, fmt)
+            except CaptureImportError as exc:
+                _fail(str(exc))
+            endpoints: set[int] = set()
+            for raw in result.exchanges:
+                # identifier values are hashed in memory before redaction; raw values never persist
+                ids = hashed_sightings(id_key, extract_identifiers(
+                    raw.response_body, markers, redactor.is_sensitive_key))
+                ex = _annotate(redactor.redact_exchange(raw))  # Phase A before persistence
+                k = endpoint_key(ex)
+                eid = repo.upsert_endpoint(pid, k.method, k.host, k.path_template, k.query_keys, k.content_type)
+                endpoints.add(eid)
+                cid = repo.add_capture(pid, _capture_in(ex, label, result.source_file), endpoint_id=eid)
+                repo.add_sightings(pid, cid, ids)
+            typer.echo(
+                f"imported {len(result.exchanges)} exchanges into {project!r} as {label!r} "
+                f"({len(endpoints)} endpoints; skipped {result.skipped_out_of_scope} out of scope, "
+                f"{result.skipped_invalid} invalid)"
+            )
+
+
+def _annotate(ex: CapturedExchange) -> CapturedExchange:
+    """Derive value-free request features from the Phase A-redacted request body."""
+    keys = body_key_paths(ex.request_body, ex.request_mime) if ex.method.upper() in WRITE_METHODS else ()
+    return ex.model_copy(update={
+        "graphql_operation": graphql_operation(ex.method, ex.path, ex.request_body),
+        "request_key_paths": keys,
+    })
 
 
 def _capture_in(ex: CapturedExchange, label: str, source: str) -> CaptureIn:
@@ -162,6 +204,7 @@ def _capture_in(ex: CapturedExchange, label: str, source: str) -> CaptureIn:
         path=ex.path, query_keys=ex.query_keys, status_code=ex.status_code,
         request_headers=ex.request_headers, response_headers=ex.response_headers,
         response_mime=ex.response_mime, response_body=ex.response_body,
+        graphql_operation=ex.graphql_operation, request_key_paths=ex.request_key_paths,
     )
 
 
@@ -170,7 +213,8 @@ def _exchange(row: CaptureRow) -> CapturedExchange:
         method=row.method, url=row.url, host=row.host, path=row.path, query_keys=row.query_keys,
         status_code=row.status_code, request_headers=row.request_headers,
         response_headers=row.response_headers, response_mime=row.response_mime,
-        response_body=row.response_body,
+        response_body=row.response_body, graphql_operation=row.graphql_operation,
+        request_key_paths=row.request_key_paths,
     )
 
 
@@ -214,6 +258,7 @@ def diff(
             for e in repo.list_endpoints(pid)
         }
         report = record_diffs(repo, pid, diffs, a, b, evidence=evidence, endpoint_ids=ids)
+        sig = _signals(cfg, repo, pid, a, b, (side_a, side_b))
     structural = sum(1 for d in diffs if d.classification == "structural_anomaly")
     for row in report.rows:
         typer.echo(f"{row.signature_id}  {row.classification:<25} {row.confidence:<6} "
@@ -222,6 +267,7 @@ def diff(
         f"{len(diffs)} findings ({structural} structural, {len(diffs) - structural} informational); "
         f"{report.new} new, {report.repeated} repeated"
     )
+    typer.echo(f"review signals: {summarize_signals(sig) or 'none'} (details: trafficdiff signals)")
 
 
 Sides = tuple[tuple[CapturedExchange, ...], tuple[CapturedExchange, ...]]
@@ -283,19 +329,73 @@ def matrix(
     typer.echo(f"wrote {path} ({len(m.rows)} endpoints: {summarize(m.rows) or 'none'})")
 
 
+def _export_pair(rows: list[AnomalyRow], a: str | None, b: str | None) -> tuple[str, str] | None:
+    """Explicit --a/--b, else the single role pair recorded by `diff`."""
+    if a is not None and b is not None:
+        return a, b
+    pairs = {(r.role_a, r.role_b) for r in rows}
+    return pairs.pop() if len(pairs) == 1 else None
+
+
 def _export_matrix(
     cfg: AppConfig, repo: Repository, pid: int, rows: list[AnomalyRow], a: str | None, b: str | None
 ) -> BoundaryMatrix | None:
     """Matrix for export: explicit --a/--b, else the single role pair recorded by `diff`."""
-    if a is None or b is None:
-        pairs = {(r.role_a, r.role_b) for r in rows}
-        if len(pairs) != 1:
-            return None
-        a, b = pairs.pop()
-    side_a, side_b = _load_sides(cfg, repo, pid, a, b)
+    pair = _export_pair(rows, a, b)
+    if pair is None:
+        return None
+    side_a, side_b = _load_sides(cfg, repo, pid, *pair)
     if not side_a and not side_b:
         return None
-    return build_matrix(side_a, side_b, a, b)
+    return build_matrix(side_a, side_b, *pair)
+
+
+# --- signals ---------------------------------------------------------------------------------
+
+def _signals(
+    cfg: AppConfig, repo: Repository, pid: int, a: str, b: str, sides: Sides | None = None
+) -> ReviewSignals:
+    """Passive review signals for a role pair (identifier hashes + normalized captures)."""
+    side_a, side_b = sides if sides is not None else _load_sides(cfg, repo, pid, a, b)
+    labels = {
+        r.id: endpoint_label(_exchange(r))
+        for label in (a, b) for r in repo.list_captures(pid, label)
+    }
+    sightings = [
+        Sighting(s.role_label, s.status_code, labels[s.capture_id], s.kind, s.id_hash, s.json_path)
+        for s in repo.list_sightings(pid) if s.capture_id in labels
+    ]
+    return build_signals(a, b, sightings, (*side_a, *side_b), cfg.signals.mass_assignment_fields)
+
+
+@app.command("signals")
+def signals_cmd(
+    ctx: typer.Context,
+    project: ProjectOpt,
+    a: Annotated[str, typer.Option("--a", help="Role A label.")],
+    b: Annotated[str, typer.Option("--b", help="Role B label.")],
+    fmt: Annotated[str, typer.Option("--format", "-f", help="md or json.")] = "md",
+    output: Annotated[Path | None, typer.Option("--output", "-o", help="Write to file instead of stdout.")] = None,
+) -> None:
+    """Passive review signals: cross-role identifier overlap and mass-assignment surface (no requests sent)."""
+    cfg = _config(ctx)
+    if a == b:
+        _fail("--a and --b must be different labels", EXIT_USAGE)
+    if fmt not in ("md", "json"):
+        _fail("--format must be 'md' or 'json'", EXIT_USAGE)
+    with _repo(cfg) as repo:
+        pid = repo.require_project(project)
+        sides = _sides(cfg, repo, pid, project, a, b)
+        sig = _signals(cfg, repo, pid, a, b, sides)
+    text = render_signals_json(sig) if fmt == "json" else render_signals_md(sig)
+    if output is None:
+        typer.echo(text, nl=False)
+        return
+    try:
+        path = write_report(text, output)
+    except OSError as exc:
+        _fail(f"cannot write {output}: {exc}")
+    typer.echo(f"wrote {path} ({summarize_signals(sig) or 'no signals'})")
 
 
 # --- export ----------------------------------------------------------------------------------
@@ -311,8 +411,11 @@ def export(
     with_matrix: Annotated[
         bool, typer.Option("--matrix/--no-matrix", help="Append the compact boundary matrix section.")
     ] = True,
-    a: Annotated[str | None, typer.Option("--a", help="Role A label for the matrix.")] = None,
-    b: Annotated[str | None, typer.Option("--b", help="Role B label for the matrix.")] = None,
+    with_signals: Annotated[
+        bool, typer.Option("--signals/--no-signals", help="Append the passive review signals section.")
+    ] = True,
+    a: Annotated[str | None, typer.Option("--a", help="Role A label for the matrix and signals.")] = None,
+    b: Annotated[str | None, typer.Option("--b", help="Role B label for the matrix and signals.")] = None,
 ) -> None:
     """Write a budgeted, redacted md/json report to disk."""
     cfg = _config(ctx)
@@ -326,11 +429,13 @@ def export(
         rows = repo.list_anomalies(pid, include_reviewed=True)
         n_endpoints = len(repo.list_endpoints(pid))
         bm = _export_matrix(cfg, repo, pid, rows, a, b) if with_matrix else None
+        pair = _export_pair(rows, a, b) if with_signals else None
+        sig = _signals(cfg, repo, pid, *pair) if pair is not None else None
     try:
         text = export_report(
             rows, project, fmt,  # type: ignore[arg-type]
             budget=total, per_item_budget=min(cfg.export.per_item_budget, total),
-            include_reviewed=include_reviewed, endpoint_count=n_endpoints, matrix=bm,
+            include_reviewed=include_reviewed, endpoint_count=n_endpoints, matrix=bm, signals=sig,
         )
     except ExportError as exc:
         _fail(str(exc))
