@@ -6,7 +6,8 @@ accounts (Role A vs Role B, or any number of auth contexts such as `admin`, `mem
 researchers which authorization boundaries to inspect. The analysis engine is passive:
 it never calls any LLM/API, and no command sends a request except the opt-in
 `replay --allow-active` (v0.4), which is gated, rate-limited and meant only for
-explicitly authorized, in-scope programs. It never emits vulnerability verdicts.
+explicitly authorized, in-scope programs, and the opt-in browser `capture` (v1.1).
+It never emits vulnerability verdicts.
 
 v1.0 adds an analyst workflow built for minimal tokens and reproducible evidence:
 `status` (Layer 1 dashboard), `export --profile claude` (Layer 2 briefing) and
@@ -89,7 +90,14 @@ Python 3.12+.
 ```bash
 pip install -e .            # or: pip install -e ".[dev]" to run the tests
 pytest -q
+
+# optional, only for `trafficdiff capture` (v1.1):
+pip install -e ".[browser]"
+python -m playwright install chromium
 ```
+
+Without the extra everything else works as before; `capture` exits with code 2 and
+prints the two install commands.
 
 ## Quickstart
 
@@ -236,6 +244,85 @@ trafficdiff mark-reviewed [ID...] -p demo [--endpoint '*/admin/*'] [--priority R
   at 500 characters before they reach SQLite. `mark-reviewed <signature_id>`
   behaves exactly as before.
 
+### Browser capture (v1.1)
+
+```bash
+# Role A: log in by hand, then deterministic exploration; writes the plan
+trafficdiff capture -p demo --role A --start-url https://app.target.com/home \
+                    --login-url https://app.target.com/login
+# Role B (fresh, isolated browser): replay A's routes through B's own links
+trafficdiff capture -p demo --role B --plan .trafficdiff/capture/demo/A/discovery-plan.json \
+                    --login-url https://app.target.com/login
+# unauthenticated role, no window
+trafficdiff capture -p demo --role unauth --plan .trafficdiff/capture/demo/A/discovery-plan.json \
+                    --no-login --headless
+trafficdiff matrix -p demo --roles A,B,unauth
+```
+
+- **Manual login only.** A visible browser opens at `--login-url` (default: the
+  start URL). Sign in (2FA / CAPTCHA are fine) and press Enter in the terminal.
+  Nothing from the login phase is recorded; the scope guard is already active
+  (`--login-host` adds e.g. an SSO provider for the login phase only).
+- **Isolation.** Every run launches its own browser with a fresh, non-persistent
+  context (no profile, no saved storage state): roles never share cookies, storage
+  or cache.
+- **Role A (discovery)** walks breadth-first from `--start-url`: links only, in sorted
+  order, one concrete page per normalized route (`/orders/{id}`), never clicking
+  buttons or submitting forms (both are listed as blocked actions). It writes
+  `.trafficdiff/capture/<project>/A/discovery-plan.json` in the same pass:
+  `normalized_routes`, `navigation_actions`, `route_parameters`, `blocked_actions`,
+  `coverage`. The plan is value-free: templated routes and query key names only,
+  never IDs, query values, link texts or bodies.
+- **Role B (`--plan`)** opens only its start URL and then follows links on its own
+  pages whose normalized route is in the plan, so it reaches `/orders/{id}` with its
+  own IDs, never A's. A plan route B cannot reach is reported as missing
+  (`no_link_found`, `inaccessible:http_403`, `inaccessible:redirected_to_login`,
+  `truncated:max_pages`, ...), never substituted.
+- **Limits** (defaults / hard caps): `--max-pages 50/1000`, `--max-depth 3/10`,
+  `--max-requests 500/10000`, `--max-duration 600/3600` seconds (login excluded).
+  Defaults can be set in the `capture:` section of `config.yaml`.
+- **Scope guard** (every request, at Playwright's routing layer; service workers
+  blocked so nothing bypasses it):
+  - navigations: the start URL's origin only, inside `--allow-path` and outside
+    `--deny-path` prefixes; XHR / fetch / other: `scope.allowed_hosts` only;
+  - WebSockets and EventSource: blocked unless `--allow-websockets` (then in scope);
+  - `POST` / `PUT` / `PATCH` / `DELETE`: blocked unless `--allow-mutations`;
+    `--allow-graphql-reads` lets a POST through only when every GraphQL operation
+    in it is a `query` (never a mutation or subscription; persisted queries
+    without a document stay blocked);
+  - `GET` is never assumed safe: the URL, link text, accessible name
+    (`aria-label`, `aria-labelledby`), title and form / button intent are checked
+    against a word denylist (`logout`, `signout`, `sign-out`, `delete`, `remove`,
+    `destroy`, `cancel`, `revoke`, `deactivate`, `unsubscribe`, `reset`; whole
+    words, camelCase aware; `capture.deny_words` adds more);
+  - redirects are re-checked at every hop. Playwright only routes the first URL of
+    a redirect chain, so the guard fetches each request itself without following
+    redirects: subresource hops are checked and fetched one by one, and a
+    navigation redirect is replaced by an inert page while the driver opens the
+    checked target as a new, guarded navigation (max 5 hops);
+  - third-party scripts, styles, fonts and images load so SPAs render, but are
+    never recorded; same-origin assets are not recorded either unless
+    `--record-assets`; `--strict-assets` blocks third-party assets entirely.
+- **HAR handling.** The HAR is written only to `.trafficdiff/tmp/capture-*/`
+  (a `*` `.gitignore` is created in `.trafficdiff/`), imported through the normal
+  `import` pipeline (scope filter, noise rules, Phase A redaction before SQLite)
+  and then deleted in a `finally` block, also when the walk, the import or the
+  browser fails, or on Ctrl+C. This is ordinary file deletion and directory
+  cleanup, not a secure erase: on SSDs and journaling / copy-on-write filesystems
+  deleted data may stay physically recoverable, so use full-disk encryption if
+  that matters. Raw HAR content is never printed.
+- **Coverage report.** Printed as a summary (or `--json`) and saved as
+  `.trafficdiff/capture/<project>/<role>/coverage.json`: visited routes with
+  outcome, failed navigations, discovered-but-not-visited routes with the reason,
+  blocked actions (kind, route, matched deny word and field), blocked requests
+  (reason, resource type, route or host), link and network counts, the limits that
+  cut the walk, the import state (`imported`, `partial` with records written of
+  total, `failed`, `skipped_empty`), the temp-file cleanup result, and for `--plan`
+  runs the A/B comparison (`shared`, `a_only` with reasons, `b_only`).
+- **Exit codes.** 0 done (also when a limit cut the walk; see the report), 1 import
+  failed or partial, temp cleanup failed, or the browser failed, 2 usage error or
+  missing `browser` extra, 130 interrupted (temp files are still deleted).
+
 ### Noise filtering
 
 Optional, empty by default (nothing suppressed):
@@ -340,9 +427,10 @@ A finding for the `json_schema_diff.json` scenario (Role A's users carry
 ## Security and redaction guarantees
 
 - **Passive by default.** Input is local `.har` / Burp `.xml` files; no fuzzing,
-  crawling, payloads or LLM/API calls. The only command that can send traffic is
-  `replay --allow-active` (see below); every other command, and replay's default
-  dry-run, opens no socket and resolves no name.
+  payloads or LLM/API calls. The only commands that can send traffic are
+  `replay --allow-active` (see below) and the opt-in browser `capture` (a guarded,
+  read-only-by-default walk you start after logging in yourself); every other
+  command, and replay's default dry-run, opens no socket and resolves no name.
 - **Redaction before persistence.** Phase A runs between import and SQLite, so raw
   secrets never reach the database or reports (verified by end-to-end tests that
   scan the DB dump and both report formats, for HAR and Burp imports).
@@ -432,6 +520,22 @@ A finding for the `json_schema_diff.json` scenario (Role A's users carry
   request. A request that reaches its time limit after sending may still have
   been processed by the target. Replay rows add no identifier sightings, so
   `signals` stays capture-only. IDNA uses Python's IDNA 2003 codec.
+- **Browser capture (v1.1), tested guarantees:** scope checks for navigations,
+  XHR / fetch, WebSockets and every redirect hop; mutation and denylist blocking
+  (URL, link text, accessible name, form / button intent); all four limits; a
+  value-free discovery plan; Role B never opening a URL built from Role A's IDs;
+  login traffic never recorded; HAR cleanup after success, import failure,
+  browser failure and Ctrl+C, with partial imports reported as such. All of it runs
+  offline against fakes under the same no-network guard; a real-Chromium smoke
+  test (`TRAFFICDIFF_BROWSER_TESTS=1`, in-process fake server, third-party assets
+  blocked) is available locally and is not part of CI.
+- **Capture limitations.** Links only: content behind buttons, forms or
+  client-side actions without an `href` is not explored in v1.1. Third-party
+  static assets are passed to the browser as-is (they are never recorded, and
+  `--strict-assets` blocks them). Requests go out through Playwright's request
+  client, not the browser's network stack, so TLS / HTTP-2 fingerprints differ
+  from a normal page load. Route templating can still keep a non-ID-looking path
+  segment (e.g. a short slug).
 - **Budget-safe export.** Evidence, then summary, then limitations are truncated
   with `... [truncated N chars]`; `signature_id`, `endpoint`, `classification`,
   `confidence` and `occurrence_count` are never cut, and JSON output always parses.

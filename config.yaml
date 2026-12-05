@@ -74,3 +74,16 @@ replay:
   #     headers: {Authorization: "env:TD_MEMBER_AUTH", Cookie: "env:TD_MEMBER_COOKIE"}
   #     query: {access_token: "env:TD_MEMBER_QTOKEN"}
   #     body: {csrf_token: "env:TD_MEMBER_CSRF"}
+
+capture:
+  # v1.1 browser capture defaults (`trafficdiff capture`, extra `trafficdiff[browser]`); flags override.
+  max_pages: 50             # hard cap 1000
+  max_depth: 3              # hard cap 10
+  max_requests: 500         # requests let through while exploring; hard cap 10000
+  max_duration: 600         # seconds of exploration, manual login excluded; hard cap 3600
+  samples_per_route: 1      # concrete pages opened per normalized route (max 5)
+  navigation_timeout: 30    # seconds per page load
+  deny_words: []            # added to the built-in denylist (logout, delete, reset, ...)
+  allow_paths: []           # navigation path prefixes, e.g. ["/app"]; empty = whole start origin
+  deny_paths: []            # never navigated, e.g. ["/admin/danger"]
+  login_hosts: []           # extra hosts during manual login only, e.g. ["login.idp.example"]
