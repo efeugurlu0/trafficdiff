@@ -11,7 +11,10 @@ differ. It is a deterministic analysis engine that shows researchers which
 authorization boundaries to inspect; it never emits vulnerability verdicts. The output is a compact,
 redacted, size-budgeted Markdown or JSON report.
 
-It makes no network requests, replays nothing and calls no LLM or external API.
+The analysis engine makes no network requests and calls no LLM or external API.
+The only exception is the opt-in controlled replay of v0.4 (section 12), a separate
+layer that is dry-run by default and sends traffic only with `--allow-active`, for
+explicitly authorized, in-scope programs.
 
 ### Goals
 - Deterministic: the same inputs always yield the same findings and report bytes.
@@ -21,7 +24,8 @@ It makes no network requests, replays nothing and calls no LLM or external API.
   Review Priority (`R0`–`R3`) orders analyst attention and is not a severity rating.
 
 ### Non-goals
-- Active testing of any kind: HTTP clients, replay, fuzzing, crawling or payloads.
+- Active testing beyond the gated controlled replay: fuzzing, crawling, payload
+  generation, scanning or mass requests.
 - Input formats other than HAR and Burp Suite "Save items" XML.
 - A web dashboard or any hosted component.
 
@@ -50,6 +54,7 @@ depend only on modules earlier in this list:
 | 9 | `dedup` | Deterministic signatures, evidence and occurrence counting |
 | 10 | `exporter` | Budgeted Markdown and JSON reports (with compact matrix and signals sections) |
 | 11 | `cli` | Command surface; the only module that wires the others together |
+| 12 | `replay/*` | v0.4 controlled replay (`reader`, `hostguard`, `scrub`, `transport`, `runner`, `outcome`, `persist`); no passive module imports it |
 
 Core logic has no CLI dependency, so other front ends (a read-only query tool,
 HAR producers, a ranker) can reuse it unchanged.
@@ -64,6 +69,9 @@ diff:    storage ─▶ normalizer (Phase B) ─▶ differ ─▶ dedup ─▶ s
 matrix:  storage ─▶ normalizer (Phase B) ─▶ matrix ─▶ stdout or file
 signals: storage ─▶ normalizer (Phase B) ─▶ signals ─▶ stdout or file
 export:  storage ─▶ exporter (+ matrix, + signals) ─▶ report file
+replay:  HAR / Burp XML ─▶ reader (scope, noise, dedup; RAM only) ─▶ scrub + auth swap + pre-send gate
+         ─▶ [dry-run: masked eligibility report] or hostguard (DNS once, IP policy, pin)
+         ─▶ transport (pinned IP, TLS verify, limits) ─▶ outcome ─▶ persist (Phase A) ─▶ storage
 ```
 
 Phase A runs **before** persistence, so the database holds only redacted captures.
@@ -354,7 +362,7 @@ signature_id = sha256(f"{method}:{endpoint_template}:{','.join(sorted(diff_paths
 
 ## 7. Data model (SQLite)
 
-The schema version is tracked with `PRAGMA user_version = 3`, foreign keys are on,
+The schema version is tracked with `PRAGMA user_version = 4`, foreign keys are on,
 and every connection sets `PRAGMA secure_delete = ON` (replaced or deleted content
 is zeroed rather than left in free pages).
 Opening a v1 database upgrades it in one transaction: identity columns are added
@@ -364,7 +372,13 @@ classification), the `exchange_identity` view is created and `user_version` is s
 to 2. Any error rolls back to the untouched v1 database; running it again is a no-op.
 Opening a v2 database (v0.3.0) then upgrades it to 3 the same way: missing resource
 hashes are backfilled from the raw path first, then raw IDs are scrubbed from the
-stored rows (see below). A newer version than supported is refused.
+stored rows (see below). Opening a v3 database (v0.3.1) upgrades it to 4 in one
+transaction: `replay_runs` and `replay_results` are created, `captures` gains
+`origin` (`capture` | `replay`, existing rows become `capture`) and
+`replay_run_id`, and the `exchange_identity` view gains `origin`. Each step adds
+only missing objects, so a repeated or interrupted migration is safe (an
+interrupted one rolls back to v3 and completes on the next open). A newer version
+than supported is refused.
 
 **No raw IDs at rest.** Before a capture is written, ID path segments (numeric,
 UUID, 16+ hex) and ID-valued query parameters become `{id}` in `url` and `path`,
@@ -389,6 +403,8 @@ missing / null / empty stay distinct) and `authorization_outcome` (status code, 
 | `captures` | `project_id`, `endpoint_id`, `role_label`, `source_file`, request and response fields (Phase A redacted), `graphql_operation`, `request_key_paths` (JSON list; never request body values), `endpoint_identity`, `concrete_resource_hash`, `status_class`, `jwt_metadata` (structure only) |
 | `identifier_sightings` | `capture_id`, `kind` (`marker`/`email`/`uuid`/`token`), `id_hash`, `json_path`; never raw values |
 | `project_keys` | `project_id`, random `hmac_key` for identifier hashing |
+| `replay_runs` | `project_id`, `mode`, `source_role`, `target_role`, `settings` (non-secret limits as JSON), `planned`/`sent`/`refused`/`errors`, `stop_reason`, `tool_version` |
+| `replay_results` | `run_id`, `seq`, `source_fingerprint` (HMAC), `endpoint_identity`, `http_method`, `operation_identity`, `concrete_resource_hash`, `auth_context`, `source_role`, `outcome`, `reason`, `status_code`, `baseline_status`, `baseline_comparison`, `structure_comparison`, `response_observation`, `review_priority`, `response_bytes`, `truncated`, `redirect_hops`, `capture_id`, `baseline_capture_id`; never a URL, header value or body |
 | `anomalies` | `signature_id TEXT NOT NULL`, `classification` and `confidence` (CHECK-constrained), `anomaly_types`, `diff_paths`, `diff_summary`, `redacted_evidence`, `limitations`, `occurrence_count INTEGER NOT NULL DEFAULT 1`, `first_seen_at`, `last_seen_at`, `reviewed INTEGER NOT NULL DEFAULT 0`, `reviewed_at TEXT`, `review_priority` (`R0`–`R3`); `UNIQUE(project_id, signature_id)` |
 
 The uniqueness constraint is composite rather than global, so two projects can
@@ -452,7 +468,16 @@ trafficdiff export --project <name> --format md|json --budget 8000 [--include-re
                    [--roles <a,b,...>|all] [-o <file>]
 trafficdiff mark-reviewed <signature_id> --project <name>
 trafficdiff list --project <name> [--unreviewed]
+trafficdiff replay <file.har|file.xml>... --project <name> --source-role <label> --as-role <label>
+                   [--allow-active | --dry-run] [--allow-mutations] [--max-requests 25] [--rate 1.0]
+                   [--concurrency 1] [--timeout 10] [--max-response-bytes 1048576]
+                   [--max-request-bytes 65536] [--follow-redirects 0] [--ca-bundle <pem>]
+                   [--endpoint <template>] [--format auto|har|burp-xml] [--json]
+trafficdiff replay-results --project <name> [--run <id>] [--format md|json]
 ```
+
+`matrix` and `export` accept `--include-replay` (v0.4); without it they read only
+imported captures, exactly as in v0.3.1.
 
 Global options are `--config/-c` (also `TRAFFICDIFF_CONFIG`; default
 `./config.yaml`), `--verbose` and `--version`. The database path from config is
@@ -528,3 +553,104 @@ resolved from the working directory.
   crashes, and the temp directory for zero occurrences.
 - Migration tests cover fresh databases, v1 upgrades with and without Phase 2A
   columns, idempotency and rollback on failure.
+
+- Replay tests (v0.4) use in-memory fakes for the resolver, the connect function,
+  the TLS context and the transport. An autouse fixture makes every DNS lookup and
+  socket connect raise in every test, and fails a test that attempted one, so the
+  suite proves zero external network traffic.
+
+## 12. Controlled replay (v0.4)
+
+Replay re-sends captured requests as another role. It is a separate package
+(`trafficdiff.replay`); the passive core never imports it, and replay feeds the
+core only through stored, Phase A-redacted captures.
+
+**Layers.**
+1. *Capture reader*: the passive importer (same scope filter), noise filter,
+   exact-duplicate removal; raw requests stay in RAM.
+2. *Safety and auth swap* (`scrub`, `hostguard`):
+   - Headers are rebuilt from an allowlist (`Accept`, `Accept-Language`,
+     `X-Requested-With`, `replay.forward_headers`); credential-like names cannot be
+     allowlisted. Fixed `User-Agent`, `Accept-Encoding: identity` and
+     `replay.extra_headers` are added, then the target role's credentials.
+   - Credentials come only from `replay.credentials.<role>` as `env:VAR`
+     references, read from the environment only in active mode. Roles in
+     `review.unauthenticated_roles` get none; other roles must have some.
+   - Secret-looking query, urlencoded-form and JSON keys (redaction rules plus
+     `replay.secret_params`, nested objects and arrays included) are replaced by
+     the operator value for that key or the request is refused.
+   - Bodies: JSON and urlencoded only; multipart, binary, unknown, malformed,
+     non-UTF-8, too deep (32) or too large bodies, and bodies on `GET`, are refused.
+   - Pre-send gate: refuses a request that still contains any source credential
+     value (raw, URL-encoded, URL-decoded, base64), a JWT anywhere, or a
+     Bearer/Basic value in the URL or headers, outside the injected credentials.
+     Any internal error refuses (`scrub_failed`). Reasons are fixed codes.
+   - Methods: `GET` only; `POST`/`PUT`/`PATCH`/`DELETE` need `--allow-mutations`;
+     anything else is refused.
+3. *Transport*: stdlib `http.client`, one connection per request, `Connection:
+   close`. It connects to the pinned IP, verifies the peer address, then TLS with
+   `CERT_REQUIRED`, `check_hostname` and SNI = original hostname (TLS 1.2+;
+   `--ca-bundle` adds trust, nothing disables it). `Host` is the original hostname.
+   No proxy is ever used. A per-request deadline covers connect, TLS, send and
+   every read. The response is read in 16 KiB chunks and counted; past
+   `--max-response-bytes` reading stops and only status and headers are kept.
+   gzip/deflate answers are decoded under the same cap. No retries.
+4. *Runner*: `concurrency` workers (1–4, default 1) share a rate limiter (default
+   1 req/s); `--max-requests` (default 25, max 1000) caps every send including
+   redirect hops. The run stops on 429, 503 with `Retry-After`, three transport
+   errors in a row, an unknown transport failure, a rejected destination or a
+   failed redirect check; unsent requests are recorded as `not_sent_run_stopped`.
+   Redirects are followed only with `--follow-redirects N` (max 5): each hop is
+   re-checked (allowlist, port, scheme, method gate, DNS + IP), 303 (and 301/302
+   after a non-GET) becomes `GET` without body, and a cross-origin hop drops the
+   injected headers (a cross-origin hop carrying a credential body stops the run).
+5. *Persistence*: known secret values (injected and source, with their parts and
+   encodings) are replaced by `[REDACTED]`, then Phase A runs, then a final check
+   looks for any known secret form; on failure only the outcome row is stored
+   (`redaction_failed`). Replayed captures are stored with `origin = 'replay'`,
+   no endpoint row (inventory unchanged) and no identifier sightings.
+
+**Destination policy.** Hostnames are case-folded, IDNA-encoded and stripped of
+one trailing dot; `userinfo@`, backslashes, percent-escapes, whitespace, control
+characters and non-canonical numeric hosts are refused. `replay.allowed_hosts`
+entries match exactly or, as `*.base`, subdomains only. The host is resolved once
+per request (literal IPs are not resolved); every answer must be public unicast
+(`ipaddress.is_global` plus an explicit block list covering loopback, RFC 1918,
+link-local, CGNAT, ULA, documentation, benchmarking, multicast, reserved and
+IPv4-mapped/NAT64/6to4/Teredo embeddings), or inside `replay.allow_private_networks`
+(CIDR, at least /8 or /32; never unspecified, multicast or broadcast). Otherwise
+the run stops. The first validated address is pinned and used for the socket.
+
+**Baseline linkage.** Each result row holds an HMAC source fingerprint (method,
+Phase A-redacted URL, digest of the redacted body), the same `endpoint_identity`,
+`operation_identity` and `concrete_resource_hash` that import computes (so it
+links to the stored capture of the source role, `baseline_capture_id`), the target
+`auth_context`, the outcome, the replay status, the source capture's status and
+the comparison (`same_status_review`, `access_diverged`, `status_diverged`), a
+JSON key-structure comparison (`same`, `diverged`, `-`), the neutral response
+observation and a Review Priority (unauth 2xx JSON resource `R0`; other role 2xx
+JSON with the baseline's structure `R1`, with a different structure `R2`;
+everything else `R3`).
+
+**Response observations** (heuristic, neutral): `login_page` (redirect to a
+login/SSO route, or HTML with a password form), `soft_404` (2xx HTML/text that
+reads "not found"), `spa_fallback` (2xx HTML app shell, or HTML where the baseline
+was JSON), `json_resource_response` (2xx non-empty JSON), `generic_error_page`
+(5xx or an HTML error title), `other`.
+
+**Dry-run.** Default. Prints the masked eligibility report (method, host, path
+template, query key names, header count, credential names, refusal reason).
+It performs no DNS lookup, opens no socket, reads no credential value from the
+environment and writes nothing to the database.
+
+**Known limitations.**
+- One request per source exchange; observations are heuristics and can mislabel
+  (a JSON error body with content reads as `json_resource_response`).
+- Requests whose secret parameters have no operator value, or that reuse a source
+  credential value elsewhere, are refused rather than adapted.
+- HTTP/1.1 only; no HTTP/2, WebSocket or streaming request bodies.
+- A request that hits its deadline after sending may still have been processed.
+- The target's own behaviour (caches, side effects of `GET`) is out of scope;
+  replay only targets what the operator lists.
+- IDNA uses Python's built-in IDNA 2003 codec.
+- Replay rows add no identifier sightings, so `signals` remains capture-only.

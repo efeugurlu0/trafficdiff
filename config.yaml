@@ -34,7 +34,7 @@ export:
 
 storage:
   db_path: .trafficdiff/trafficdiff.db
-  # schema versioned via PRAGMA user_version = 3 (older databases upgrade on open)
+  # schema versioned via PRAGMA user_version = 4 (older databases upgrade on open)
 
 signals:
   # Optional literal canary strings planted in Role A data (min 4 chars); only keyed hashes are stored
@@ -58,3 +58,19 @@ review:
   unauthenticated_roles: [unauth, unauthenticated, anonymous, anon, public, logged-out, noauth, none]
   # Response fields whose presence differs between auth contexts on same-status 2xx -> R0
   sensitive_fields: [email, phone, ssn, password, passwordHash, address, dob, birthDate, salary, iban, cardNumber, creditCard, apiKey, secret, token, role, roles, isAdmin, permissions, balance, tenantId, ownerId]
+
+replay:
+  # v0.4 controlled replay. Dry-run is the default; nothing is sent without --allow-active.
+  # Only for explicitly authorized, in-scope programs. GET requests can change state too.
+  allowed_hosts: []         # exact hosts, e.g. ["api.target.com"]; "*.target.com" = subdomains only
+  allow_private_networks: [] # designated lab CIDRs only, e.g. ["10.20.0.0/24"]; all non-public IPs blocked otherwise
+  allow_http: false
+  allowed_ports: [80, 443]
+  forward_headers: []       # extra non-credential request headers to copy from the capture
+  extra_headers: {}         # fixed non-secret headers, e.g. {X-Research: "handle"}
+  secret_params: []         # extra parameter / JSON key names treated as secrets
+  credentials: {}           # per target role, env:VAR references only, e.g.
+  #   member:
+  #     headers: {Authorization: "env:TD_MEMBER_AUTH", Cookie: "env:TD_MEMBER_COOKIE"}
+  #     query: {access_token: "env:TD_MEMBER_QTOKEN"}
+  #     body: {csrf_token: "env:TD_MEMBER_CSRF"}

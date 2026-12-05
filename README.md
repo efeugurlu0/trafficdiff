@@ -1,10 +1,12 @@
 # TrafficDiff
 
-A local, strictly passive CLI that turns browser HAR captures or Burp Suite XML
-exports from several accounts (Role A vs Role B, or any number of auth contexts such as
-`admin`, `member`, `guest`, `unauth`) into a compact, redacted list of structural
-differences — showing researchers which authorization boundaries to inspect — without
-sending a single request or calling any LLM/API. It never emits vulnerability verdicts.
+A local CLI that turns browser HAR captures or Burp Suite XML exports from several
+accounts (Role A vs Role B, or any number of auth contexts such as `admin`, `member`,
+`guest`, `unauth`) into a compact, redacted list of structural differences — showing
+researchers which authorization boundaries to inspect. The analysis engine is passive:
+it never calls any LLM/API, and no command sends a request except the opt-in
+`replay --allow-active` (v0.4), which is gated, rate-limited and meant only for
+explicitly authorized, in-scope programs. It never emits vulnerability verdicts.
 
 ## What it solves
 
@@ -31,7 +33,11 @@ and leaks secrets. TrafficDiff does the deterministic work locally:
   (`role`, `isAdmin`, `plan`, ...) in resource families that accept writes,
 - deduplicates findings across runs with persistent review state,
 - exports a budgeted Markdown/JSON report that is always valid and never
-  claims a "confirmed vulnerability".
+  claims a "confirmed vulnerability",
+- optionally replays captured requests as another role (v0.4, dry-run by default)
+  with outbound secret scrubbing, a host/IP allowlist pinned against DNS rebinding,
+  rate/count/size/time limits, and neutral response observations linked to the
+  captured baseline.
 
 ## Pipeline
 
@@ -52,7 +58,7 @@ import ─▶ redact (Phase A) ─▶ SQLite + inventory      trafficdiff import
 | `config` | YAML + Pydantic schema, anchored host allowlist, noise and review settings |
 | `identity` | Explicit identity model: endpoint, method, operation, concrete resource hash, auth context, outcome |
 | `importer` | Pure HAR and Burp XML parsers (plain/base64, gzip/deflate/chunked; DTD/XXE rejected), format auto-detection |
-| `storage` | SQLite schema (`PRAGMA user_version` 2, transactional v1 → v2 migration), repository layer |
+| `storage` | SQLite schema (`PRAGMA user_version` 4, transactional, idempotent v1 → v2 → v3 → v4 migrations), repository layer |
 | `graphql` | Batched GraphQL request decomposition, response items paired by index |
 | `noise` | Config-driven noise filters (paths, JSON paths, shared identifiers by HMAC) |
 | `inventory` | Path templating (`/users/42` → `/users/{id}`), GraphQL operation keys, endpoint grouping |
@@ -65,6 +71,7 @@ import ─▶ redact (Phase A) ─▶ SQLite + inventory      trafficdiff import
 | `observations` / `jwtmeta` | `passive_security_observation`: CORS, cache, JWT structure (alg, `kid` presence, claim names) |
 | `dedup` | `signature_id = sha256(method:endpoint:paths:types)[:16]`, occurrence counting |
 | `exporter` | Priority-based budget truncation, Markdown/JSON writers |
+| `replay/*` | v0.4 controlled replay: `reader`, `hostguard`, `scrub`, `transport`, `runner`, `outcome`, `persist` (decoupled from the passive core) |
 | `cli` | `typer` commands wiring it all together |
 
 Every step is deterministic: same input, same output.
@@ -133,6 +140,48 @@ captured by several contexts, and how many of those got different status classes
 `diff`, `list`, `export` and `signals` show the priority and sort `R0` → `R3`
 (budget trimming drops `R3` first). Unauthenticated labels and the sensitive field
 list live under `review:` in `config.yaml`.
+
+### Controlled replay (v0.4)
+
+Replay sends captured requests again **as another role** to see how the target
+answers. Use it only on programs where you are explicitly authorized to test, and
+only against in-scope hosts. `GET` requests can change state too.
+
+```yaml
+replay:
+  allowed_hosts: ["api.target.com"]        # exact hosts; "*.target.com" = subdomains only (never the apex)
+  allow_private_networks: []               # e.g. ["10.20.0.0/24"] for a designated lab only
+  credentials:                             # env:VAR references only; literal secrets are rejected
+    member:
+      headers: {Authorization: "env:TD_MEMBER_AUTH", Cookie: "env:TD_MEMBER_COOKIE"}
+      query: {access_token: "env:TD_MEMBER_QTOKEN"}   # replaces this parameter where the capture has it
+      body: {csrf_token: "env:TD_MEMBER_CSRF"}        # replaces this JSON / form key where present
+```
+
+```bash
+# dry-run (default): masked eligibility report; no DNS lookup, no socket, no database write
+trafficdiff replay admin.har -p demo --source-role admin --as-role member
+# active: sends only the eligible requests (GET only unless --allow-mutations)
+export TD_MEMBER_AUTH="Bearer ..."
+trafficdiff replay admin.har -p demo --source-role admin --as-role member --allow-active \
+  [--max-requests 25] [--rate 1.0] [--concurrency 1] [--timeout 10] [--max-response-bytes 1048576] \
+  [--max-request-bytes 65536] [--follow-redirects 0] [--ca-bundle lab-ca.pem] [--endpoint /api/x/{id}] [--json]
+trafficdiff replay-results -p demo [--run 3] [--format md|json]
+trafficdiff matrix -p demo --include-replay        # replayed responses join the N-role matrix
+trafficdiff export -p demo --include-replay
+```
+
+Roles listed in `review.unauthenticated_roles` (`unauth`, `anonymous`, ...) are
+replayed with every credential stripped. Any other role needs `replay.credentials`.
+
+Each outcome is stored with its keyed source fingerprint, `endpoint_identity`,
+method, operation, `concrete_resource_hash`, auth context, status, the baseline
+status from the capture (`same_status_review`, `access_diverged`, `status_diverged`),
+a JSON key-structure comparison (`same`, `diverged`, `-`), a neutral response
+observation (`login_page`, `soft_404`, `spa_fallback`, `json_resource_response`,
+`generic_error_page`, `other`) and a Review Priority. Replayed responses are
+stored as captures of the target role (`origin = 'replay'`); every existing command
+ignores them unless `--include-replay` is given, so v0.3.1 outputs are unchanged.
 
 ### Noise filtering
 
@@ -232,8 +281,10 @@ A finding for the `json_schema_diff.json` scenario (Role A's users carry
 
 ## Security and redaction guarantees
 
-- **Passive only.** Input is local `.har` / Burp `.xml` files. No HTTP client, replay, fuzzing,
-  crawling or payloads; no LLM/API calls.
+- **Passive by default.** Input is local `.har` / Burp `.xml` files; no fuzzing,
+  crawling, payloads or LLM/API calls. The only command that can send traffic is
+  `replay --allow-active` (see below); every other command, and replay's default
+  dry-run, opens no socket and resolves no name.
 - **Redaction before persistence.** Phase A runs between import and SQLite, so raw
   secrets never reach the database or reports (verified by end-to-end tests that
   scan the DB dump and both report formats, for HAR and Burp imports).
@@ -280,6 +331,46 @@ A finding for the `json_schema_diff.json` scenario (Role A's users carry
   informational, and array length differences (pagination) are ignored.
   Missing keys, explicit `null` and empty values (`""`, `[]`, `{}`) are labelled
   separately. Nothing claims exploitability.
+- **Controlled replay (v0.4), tested guarantees:**
+  - *Dry-run default*: without `--allow-active` nothing is resolved, connected, read
+    from the credential environment or written to the database.
+  - *Auth isolation*: request headers are rebuilt from an allowlist, so the source
+    role's `Cookie`, `Authorization`, API-key, CSRF, `Origin` and `Referer` never
+    leave; only the target role's `env:` credentials are added (none for unauth).
+    Secret-looking query, form and JSON keys must be replaced by an operator value
+    or the request is refused. A final gate refuses any request still carrying a
+    source credential value (raw, URL-encoded, base64) or a JWT/Bearer token.
+  - *Payloads*: multipart, binary, unknown or malformed bodies, bodies on `GET`,
+    JSON deeper than 32 levels and bodies over `--max-request-bytes` are refused
+    before sending. Nothing is written to temp files.
+  - *Destination*: hosts are normalized (case, IDNA, trailing dot) and must match
+    `replay.allowed_hosts` exactly (`*.x` for subdomains); `userinfo@`, odd numeric
+    hosts (`127.1`, `0x7f000001`), non-default ports and plain HTTP are refused.
+    The name is resolved once; if **any** answer is loopback, private, link-local,
+    CGNAT, ULA, multicast, reserved or an IPv4-mapped/NAT64/6to4 form of one, the
+    run stops. The socket connects to the validated IP and checks the peer
+    address; TLS (always verified) and `Host` use the original hostname.
+  - *Limits*: no proxies (stdlib `http.client`, no environment proxies), mandatory
+    per-request deadline, response bytes counted while streaming and reading
+    stopped at `--max-response-bytes` (metadata only kept), `Accept-Encoding:
+    identity` with capped decompression, concurrency 1 and 1 req/s by default,
+    `--max-requests` (redirect hops count), no retries.
+  - *Stops*: HTTP 429, 503 with `Retry-After`, three transport errors in a row,
+    a rejected destination or a failed redirect check stop the run.
+    Redirects are off by default; with `--follow-redirects N` each hop is
+    re-validated and a cross-origin hop drops the injected credentials.
+  - *Storage*: replayed responses pass known-secret masking, Phase A redaction and
+    a final canary check before storage, or only the outcome row is kept.
+    The canary suite scans SQLite (+ WAL/SHM), exports, CLI output, logs and temp files.
+  - *Tests never touch the network*: an autouse guard makes every DNS lookup and
+    socket connect raise during the whole test suite.
+- **Replay limitations.** Responses are judged from one request each; the
+  observations are heuristics (a JSON error body can look like a resource). HTTP/1.1
+  only. Requests whose secrets cannot be mapped to operator values are refused
+  rather than adapted, as are source credential values reused elsewhere in a
+  request. A request that reaches its time limit after sending may still have
+  been processed by the target. Replay rows add no identifier sightings, so
+  `signals` stays capture-only. IDNA uses Python's IDNA 2003 codec.
 - **Budget-safe export.** Evidence, then summary, then limitations are truncated
   with `... [truncated N chars]`; `signature_id`, `endpoint`, `classification`,
   `confidence` and `occurrence_count` are never cut, and JSON output always parses.
