@@ -12,6 +12,17 @@ Rules (SPEC 3.5):
   and absent in the other, (b) the merged element key/type schema differs, or
   (c) one role has `[]` and the other a non-empty array.
 - Array elements are compared by merged schema, never element by element.
+
+Missing vs null vs empty (never conflated):
+- A key's state is one of `absent` (missing), `null`, `empty_string`,
+  `empty_array`, `empty_object`, or `present` (non-empty value). Change
+  descriptors use these labels, so `{}` / `{"k": null}` / `{"k": ""}` always
+  produce different evidence.
+- missing vs null is `null_vs_missing` (informational: serializers commonly
+  omit nulls). missing vs any other state stays `key_presence` /
+  `array_presence` (structural). null vs a value, and empty vs non-empty
+  strings, are `value_changed` with state descriptors; `[]` vs non-empty is
+  `array_visibility` as before.
 """
 
 from __future__ import annotations
@@ -36,6 +47,7 @@ KEY_PRESENCE = "key_presence"
 TYPE_MISMATCH = "type_mismatch"
 # informational kinds
 VALUE_CHANGED = "value_changed"
+NULL_VS_MISSING = "null_vs_missing"
 STATUS_CODE = "status_code"
 HEADER_PRESENCE = "header_presence"
 BODY_FORMAT = "body_format"
@@ -126,6 +138,27 @@ def _describe(c: Change) -> str:
 
 # --- JSON structural diff ------------------------------------------------------
 
+ABSENT = "absent"
+PRESENT = "present"
+NULL = "null"
+EMPTY_STRING = "empty_string"
+EMPTY_ARRAY = "empty_array"
+EMPTY_OBJECT = "empty_object"
+
+
+def value_state(value: Any) -> str:
+    """State label of a present value: null, empty_* or present."""
+    if value is None:
+        return NULL
+    if value == "" and isinstance(value, str):
+        return EMPTY_STRING
+    if isinstance(value, list) and not value:
+        return EMPTY_ARRAY
+    if isinstance(value, dict) and not value:
+        return EMPTY_OBJECT
+    return PRESENT
+
+
 def type_name(value: Any) -> str:
     if value is None:
         return "null"
@@ -206,13 +239,17 @@ def diff_json(a: Any, b: Any, path: str = "$") -> list[Change]:
     return sorted(out)
 
 
+def _state_or_type(value: Any) -> str:
+    """Descriptor for one side of a value/type change: empty states win over type names."""
+    state = value_state(value)
+    return type_name(value) if state == PRESENT else state
+
+
 def _diff_value(a: Any, b: Any, path: str, out: list[Change]) -> None:
     ta, tb = type_name(a), type_name(b)
     if ta != tb:
-        if "null" in (ta, tb):
-            out.append(Change(path, VALUE_CHANGED, ta, tb))
-        else:
-            out.append(Change(path, TYPE_MISMATCH, ta, tb))
+        kind = VALUE_CHANGED if NULL in (ta, tb) else TYPE_MISMATCH
+        out.append(Change(path, kind, _state_or_type(a), _state_or_type(b)))
         return
     if isinstance(a, dict):
         for k in sorted(a.keys() | b.keys()):
@@ -221,15 +258,25 @@ def _diff_value(a: Any, b: Any, path: str, out: list[Change]) -> None:
                 _diff_value(a[k], b[k], p, out)
                 continue
             present = a[k] if k in a else b[k]
-            kind = ARRAY_PRESENCE if isinstance(present, list) else KEY_PRESENCE
-            out.append(Change(p, kind, "present" if k in a else "absent", "present" if k in b else "absent"))
+            state = value_state(present)
+            if state == NULL:
+                kind = NULL_VS_MISSING
+            elif isinstance(present, list):
+                kind = ARRAY_PRESENCE
+            else:
+                kind = KEY_PRESENCE
+            out.append(Change(p, kind, state if k in a else ABSENT, state if k in b else ABSENT))
     elif isinstance(a, list):
         if bool(a) != bool(b):  # rule (c); pure length difference is ignored
             out.append(Change(path, ARRAY_VISIBILITY, _len_label(bool(a)), _len_label(bool(b))))
         elif a and b:  # rule (b)
             _diff_schema(schema_of(a), schema_of(b), f"{path}[]", out)
     elif a != b:
-        out.append(Change(path, VALUE_CHANGED))  # values are not echoed: evidence lives elsewhere
+        sa, sb = value_state(a), value_state(b)
+        if sa != sb:  # "" vs "x": state labels only, never the value
+            out.append(Change(path, VALUE_CHANGED, _state_or_type(a), _state_or_type(b)))
+        else:
+            out.append(Change(path, VALUE_CHANGED))  # values are not echoed: evidence lives elsewhere
 
 
 # --- exchange / endpoint level -----------------------------------------------------
