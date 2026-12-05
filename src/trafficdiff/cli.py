@@ -50,7 +50,8 @@ from trafficdiff.dedup import build_evidence, record_diffs
 from trafficdiff.differ import diff_roles
 from trafficdiff.exporter import ExportError, export_report, write_report
 from trafficdiff.graphql import decompose_all
-from trafficdiff.importer import FORMATS, CapturedExchange, CaptureImportError, import_capture
+from trafficdiff.ingest import Ingestor
+from trafficdiff.importer import FORMATS, CapturedExchange, CaptureImportError
 from trafficdiff.inventory import EndpointKey, endpoint_key
 from trafficdiff.matrix import (
     BoundaryMatrix,
@@ -205,41 +206,21 @@ def import_cmd(
         fmt = LEGACY_FORMAT_WORDS[word] if fmt == "auto" else fmt
     if fmt not in ("auto", *FORMATS):
         _fail(f"--format must be one of: auto, {', '.join(FORMATS)}", EXIT_USAGE)
-    matcher = HostMatcher(cfg.scope)
-    redactor = Redactor(cfg.redaction)
-    noise = NoiseFilter(cfg.noise)
-    markers = cfg.signals.identifier_markers
+    ingestor = _ingestor(cfg)
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
-        id_key = repo.identifier_key(pid)
+        repo.identifier_key(pid)
         for file in files:
             try:
-                result = import_capture(file, matcher, fmt)
-            except CaptureImportError as exc:
+                result = ingestor.ingest_file(repo, pid, label, file, fmt)
+            except (CaptureImportError, RedactionError) as exc:
                 _fail(str(exc))
-            kept = [ex for ex in result.exchanges if not noise.ignores_path(ex.path)]
-            ignored = len(result.exchanges) - len(kept)
-            # Phase A for the whole file first, in memory: if any exchange cannot be
-            # redacted safely, nothing from this file is written (fail closed).
-            try:
-                prepared = _prepare_file(kept, redactor, id_key, markers)
-            except RedactionError as exc:
-                _fail(f"{Path(file).name}: {exc}")
-            endpoints: set[int] = set()
-            for ex, ids in prepared:
-                k = endpoint_key(ex)
-                eid = repo.upsert_endpoint(pid, k.method, k.host, k.path_template, k.query_keys, k.content_type)
-                endpoints.add(eid)
-                cid = repo.add_capture(pid, _capture_in(ex, label, result.source_file), endpoint_id=eid)
-                repo.add_sightings(pid, cid, ids)
-            records = prepared
-            batch = f", {len(records)} records after GraphQL batch split" if len(records) != len(kept) else ""
-            noisy = f", {ignored} ignored by noise rules" if ignored else ""
-            typer.echo(
-                f"imported {len(kept)} exchanges{batch} into {project!r} as {label!r} "
-                f"({len(endpoints)} endpoints; skipped {result.skipped_out_of_scope} out of scope, "
-                f"{result.skipped_invalid} invalid{noisy})"
-            )
+            typer.echo(result.summary(project, label))
+
+
+def _ingestor(cfg: AppConfig) -> Ingestor:
+    """The shared import pipeline (also used by `capture`), with this module's Phase A step."""
+    return Ingestor(cfg, prepare=_prepare_file, to_row=_capture_in)
 
 
 Prepared = list[tuple[CapturedExchange, list[tuple[str, str, str]]]]
