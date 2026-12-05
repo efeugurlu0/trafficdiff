@@ -98,3 +98,13 @@ def test_three_states_give_three_distinct_signatures() -> None:
     assert len(summaries) == 6
     assert len(sigs) >= 3  # null_vs_missing / key_presence / value_changed
 
+
+def test_array_element_props_missing_vs_null() -> None:
+    assert diff_json({"u": [{"id": 1}]}, {"u": [{"id": 1, "email": None}]}) == [
+        Change("$.u[].email", NULL_VS_MISSING, "absent", "null")
+    ]
+    assert diff_json({"u": [{"id": 1, "email": None}]}, {"u": [{"id": 1, "email": "[EMAIL]"}]}) == [
+        Change("$.u[].email", VALUE_CHANGED, "null", "string")
+    ]
+    # nullable in one role, concrete in both: no noise
+    assert diff_json({"u": [{"e": None}, {"e": "x"}]}, {"u": [{"e": "y"}]}) == []

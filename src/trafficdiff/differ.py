@@ -208,19 +208,41 @@ def schema_of(elements: Iterable[Any]) -> Schema:
     return s
 
 
-def _diff_schema(sa: Schema, sb: Schema, path: str, out: list[Change]) -> None:
+def _types_label(types: set[str]) -> str:
+    return "|".join(sorted(types)) if types else NULL
+
+
+def _diff_schema(sa: Schema, sb: Schema, path: str, out: list[Change], element: bool = True) -> None:
+    """Compare two merged schemas.
+
+    `element` is True at an array element position (`$.x[]`) and False for a
+    property of object elements (`$.x[].k`). Hardening rules:
+    - heterogeneous arrays compare the set of concrete element types, and still
+      recurse into the object / array members both sides share;
+    - nulls mixed with concrete values are nullable noise; a position that is
+      only ever null on one side is reported (element: schema change, property:
+      value_changed, mirroring the plain-object null rule);
+    - nested arrays recurse with `[]` appended per level.
+    """
     ta, tb = sa.concrete_types(), sb.concrete_types()
-    if ta and tb and ta != tb:
-        out.append(Change(path, ARRAY_ELEMENT_SCHEMA, "|".join(sorted(ta)), "|".join(sorted(tb))))
-        return
-    for k in sorted(sa.props.keys() | sb.props.keys()):
-        p = f"{path}.{k}"
-        if k not in sb.props:
-            out.append(Change(p, ARRAY_ELEMENT_SCHEMA, "present", "absent"))
-        elif k not in sa.props:
-            out.append(Change(p, ARRAY_ELEMENT_SCHEMA, "absent", "present"))
-        else:
-            _diff_schema(sa.props[k], sb.props[k], p, out)
+    if ta != tb and (ta or tb):
+        if ta and tb:
+            out.append(Change(path, ARRAY_ELEMENT_SCHEMA, _types_label(ta), _types_label(tb)))
+        elif sa.types and sb.types:  # one side only ever null
+            kind = ARRAY_ELEMENT_SCHEMA if element else VALUE_CHANGED
+            out.append(Change(path, kind, _types_label(ta), _types_label(tb)))
+    if "object" in ta and "object" in tb:
+        for k in sorted(sa.props.keys() | sb.props.keys()):
+            p = f"{path}.{k}"
+            pa, pb = sa.props.get(k), sb.props.get(k)
+            if pa is None or pb is None:
+                only = pa if pa is not None else pb
+                assert only is not None
+                kind = ARRAY_ELEMENT_SCHEMA if only.concrete_types() else NULL_VS_MISSING
+                label = PRESENT if kind == ARRAY_ELEMENT_SCHEMA else NULL
+                out.append(Change(p, kind, label if pa is not None else ABSENT, label if pb is not None else ABSENT))
+            else:
+                _diff_schema(pa, pb, p, out, element=False)
     if "array" in ta and "array" in tb:
         if sa.nonempty != sb.nonempty:
             out.append(Change(path, ARRAY_VISIBILITY, _len_label(sa.nonempty), _len_label(sb.nonempty)))
