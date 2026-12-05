@@ -1,0 +1,113 @@
+<?xml version="1.0"?>
+<!DOCTYPE items [
+<!ELEMENT items (item*)>
+<!ATTLIST items burpVersion CDATA "">
+<!ATTLIST items exportTime CDATA "">
+<!ELEMENT item (time, url, host, port, protocol, method, path, extension, request, status, responselength, mimetype, response, comment)>
+<!ELEMENT time (#PCDATA)>
+<!ELEMENT url (#PCDATA)>
+<!ELEMENT host (#PCDATA)>
+<!ATTLIST host ip CDATA "">
+<!ELEMENT port (#PCDATA)>
+<!ELEMENT protocol (#PCDATA)>
+<!ELEMENT method (#PCDATA)>
+<!ELEMENT path (#PCDATA)>
+<!ELEMENT extension (#PCDATA)>
+<!ELEMENT request (#PCDATA)>
+<!ATTLIST request base64 (true|false) "false">
+<!ELEMENT status (#PCDATA)>
+<!ELEMENT responselength (#PCDATA)>
+<!ELEMENT mimetype (#PCDATA)>
+<!ELEMENT response (#PCDATA)>
+<!ATTLIST response base64 (true|false) "false">
+<!ELEMENT comment (#PCDATA)>
+]>
+<items burpVersion="2026.1" exportTime="Sat Dec 05 10:00:00 UTC 2026">
+  <item>
+    <time>Sat Dec 05 10:00:00 UTC 2026</time>
+    <url><![CDATA[https://api.target.com/api/users/1?expand=orders]]></url>
+    <host ip="192.0.2.10">api.target.com</host>
+    <port>443</port>
+    <protocol>https</protocol>
+    <method><![CDATA[GET]]></method>
+    <path><![CDATA[/api/users/1?expand=orders]]></path>
+    <extension>null</extension>
+    <request base64="true"><![CDATA[R0VUIC9hcGkvdXNlcnMvMT9leHBhbmQ9b3JkZXJzIEhUVFAvMS4xDQpIb3N0OiBhcGkudGFyZ2V0LmNvbQ0KQXV0aG9yaXphdGlvbjogQmVhcmVyIGV5SmhiR2NpT2lKSVV6STFOaUlzSW5SNWNDSTZJa3BYVkNKOS5leUp6ZFdJaU9pSmlkWEp3TFhONWJuUm9aWFJwWXlKOS5ZblZ5Y0MxemVXNTBhR1YwYVdNdGMybG4NCkNvb2tpZTogc2lkPWJ1cnBTM2NyM3RTeW50aGV0aWMNCg0K]]></request>
+    <status>200</status>
+    <responselength>343</responselength>
+    <mimetype>JSON</mimetype>
+    <response base64="true"><![CDATA[SFRUUC8xLjEgMjAwIE9LDQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL2pzb247IGNoYXJzZXQ9dXRmLTgNCkNvbnRlbnQtRW5jb2Rpbmc6IGd6aXANClNldC1Db29raWU6IHNpZD1idXJwUzNjcjN0U3ludGhldGljOyBIdHRwT25seQ0KDQofiwgA2CgUawL/NY/fC4IwHMT/FdlziQoG9RT4IJMyEPJH0cOcX2g059gmpeH/3hb1dtx94O7eiHVo54UrD0FPGLcataOSPuGMwh5epJccfAPaIMtIovVzUN0fW99HYUBFLjPDA4QLYMrubUrZiWX4POMwZ1hjUcQ0wRv8kHWZZFvfQnNXYQexrs6ehzqPW1EMl7qQzWSBRpQTTcIZqjggaRmQ6mhoxIWrUgMH19RD34Jyjt0ESlvv+v49Cr6TDHGX4uW2fAAaIP8M6gAAAA==]]></response>
+    <comment></comment>
+  </item>
+  <item>
+    <time>Sat Dec 05 10:00:00 UTC 2026</time>
+    <url><![CDATA[https://api.target.com/graphql]]></url>
+    <host ip="192.0.2.10">api.target.com</host>
+    <port>443</port>
+    <protocol>https</protocol>
+    <method><![CDATA[POST]]></method>
+    <path><![CDATA[/graphql]]></path>
+    <extension>null</extension>
+    <request base64="true"><![CDATA[UE9TVCAvZ3JhcGhxbCBIVFRQLzINCkhvc3Q6IGFwaS50YXJnZXQuY29tDQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL2pzb24NCg0KeyJvcGVyYXRpb25OYW1lIjogIkdldEJpbGxpbmciLCAicXVlcnkiOiAicXVlcnkgR2V0QmlsbGluZyB7IGJpbGxpbmcgeyBhbW91bnQgcGxhbiB9IH0iLCAidmFyaWFibGVzIjogeyJhcGlLZXkiOiAiYnVycC1zeW50aGV0aWMtYXBpLWtleSJ9fQ==]]></request>
+    <status>200</status>
+    <responselength>135</responselength>
+    <mimetype>JSON</mimetype>
+    <response base64="true"><![CDATA[SFRUUC8yIDIwMCBPSw0KQ29udGVudC1UeXBlOiBhcHBsaWNhdGlvbi9qc29uDQpUcmFuc2Zlci1FbmNvZGluZzogY2h1bmtlZA0KDQoyZg0KeyJkYXRhIjp7ImJpbGxpbmciOnsiYW1vdW50IjoxMCwicGxhbiI6InBybyJ9fX0NCjANCg0K]]></response>
+    <comment></comment>
+  </item>
+  <item>
+    <time>Sat Dec 05 10:00:00 UTC 2026</time>
+    <url><![CDATA[https://evil.com/steal]]></url>
+    <host ip="192.0.2.10">evil.com</host>
+    <port>443</port>
+    <protocol>https</protocol>
+    <method><![CDATA[GET]]></method>
+    <path><![CDATA[/steal]]></path>
+    <extension>null</extension>
+    <request base64="true"><![CDATA[R0VUIC9zdGVhbCBIVFRQLzEuMQ0KSG9zdDogZXZpbC5jb20NCg0K]]></request>
+    <status>200</status>
+    <responselength>58</responselength>
+    <mimetype>JSON</mimetype>
+    <response base64="true"><![CDATA[SFRUUC8xLjEgMjAwIE9LDQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL2pzb24NCg0KeyJ4IjoxfQ==]]></response>
+    <comment></comment>
+  </item>
+  <item>
+    <time>Sat Dec 05 10:00:00 UTC 2026</time>
+    <url><![CDATA[https://api.target.com/api/profile]]></url>
+    <host ip="192.0.2.10">api.target.com</host>
+    <port>443</port>
+    <protocol>https</protocol>
+    <method><![CDATA[PATCH]]></method>
+    <path><![CDATA[/api/profile]]></path>
+    <extension>null</extension>
+    <request base64="false"><![CDATA[PATCH /api/profile HTTP/1.1
+Host: api.target.com
+Content-Type: application/json
+
+{"displayName":"Alice","password":"burp-hunter2"}]]></request>
+    <status>403</status>
+    <responselength>79</responselength>
+    <mimetype>JSON</mimetype>
+    <response base64="false"><![CDATA[HTTP/1.1 403 Forbidden
+Content-Type: application/json
+
+{"error":"forbidden"}]]></response>
+    <comment></comment>
+  </item>
+  <item>
+    <time>Sat Dec 05 10:00:00 UTC 2026</time>
+    <url><![CDATA[https://api.target.com/api/broken]]></url>
+    <host ip="192.0.2.10">api.target.com</host>
+    <port>443</port>
+    <protocol>https</protocol>
+    <method><![CDATA[GET]]></method>
+    <path><![CDATA[/api/broken]]></path>
+    <extension>null</extension>
+    <request base64="true"><![CDATA[eA==]]></request>
+    <status>200</status>
+    <responselength>1</responselength>
+    <mimetype>JSON</mimetype>
+    <response base64="true"><![CDATA[%%%not-base64%%%]]></response>
+    <comment></comment>
+  </item>
+</items>

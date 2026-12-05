@@ -25,7 +25,8 @@ Hardened coverage (all inside the fixed four steps):
   decoded text is a `user:pass` pair, holds a JWT, or holds JSON/text with
   secrets or PII.
 - URL path segments get the same text redaction; `path` is kept in sync.
-Request bodies are not captured by the importer, so they never reach SQLite.
+Request bodies (in memory only) get the same body redaction; only their key
+paths and a GraphQL operation name, derived after redaction, are stored.
 """
 
 from __future__ import annotations
@@ -371,6 +372,7 @@ class Redactor:
                 "request_headers": tuple((n, self.redact_text(v)) for n, v in ex.request_headers),
                 "response_headers": tuple((n, self.redact_text(v)) for n, v in ex.response_headers),
                 "response_body": self.redact_body(ex.response_body, ex.response_mime),
+                "request_body": self.redact_body(ex.request_body, ex.request_mime),
             }
         )
 
@@ -387,6 +389,7 @@ class Redactor:
                 "request_headers": tuple((n, sub(v)) for n, v in ex.request_headers),
                 "response_headers": tuple((n, sub(v)) for n, v in ex.response_headers),
                 "response_body": None if ex.response_body is None else sub(ex.response_body),
+                "request_body": None if ex.request_body is None else sub(ex.request_body),
             }
         )
 

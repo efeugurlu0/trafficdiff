@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<!DOCTYPE items [
+<!ELEMENT items (item*)>
+<!ENTITY xxe SYSTEM "file:///etc/passwd">
+]>
+<items><item><url>https://api.target.com/a</url><method>GET</method><request base64="false">GET /a HTTP/1.1&#13;&#10;&#13;&#10;</request><status>200</status><response base64="false">HTTP/1.1 200 OK&#13;&#10;&#13;&#10;&xxe;</response></item></items>

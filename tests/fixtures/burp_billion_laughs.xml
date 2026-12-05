@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<!DOCTYPE items [
+<!ENTITY lol "lol">
+<!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+<!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">
+]>
+<items><item><url>https://api.target.com/a</url><comment>&lol3;</comment></item></items>
