@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from trafficdiff.config import HostMatcher
 
@@ -72,6 +72,15 @@ class ImportResult(BaseModel):
     exchanges: tuple[CapturedExchange, ...]
     skipped_out_of_scope: int
     skipped_invalid: int
+
+
+def safe_reason(exc: Exception) -> str:
+    """Log-safe reason for a skipped entry: pydantic errors echo input values, so they are summarized."""
+    if isinstance(exc, ValidationError):
+        return "invalid field values"
+    if isinstance(exc, UnicodeDecodeError):
+        return f"cannot decode bytes as {exc.encoding}"
+    return str(exc)[:200]
 
 
 def _headers(raw: Any) -> tuple[Header, ...]:
@@ -194,7 +203,7 @@ def import_har(path: str | Path, matcher: HostMatcher) -> ImportResult:
             ex = _parse_entry(entry, matcher)
         except ValueError as exc:
             invalid += 1
-            log.warning("skipping HAR entry %d in %s: %s", i, p.name, exc)
+            log.warning("skipping HAR entry %d in %s: %s", i, p.name, safe_reason(exc))
             continue
         if ex is None:
             out_of_scope += 1
@@ -489,7 +498,7 @@ def import_burp_xml(path: str | Path, matcher: HostMatcher) -> ImportResult:
             ex = _parse_burp_item(item, matcher)
         except (ValueError, UnicodeDecodeError) as exc:
             invalid += 1
-            log.warning("skipping Burp item %d in %s: %s", i, p.name, exc)
+            log.warning("skipping Burp item %d in %s: %s", i, p.name, safe_reason(exc))
             continue
         if ex is None:
             out_of_scope += 1

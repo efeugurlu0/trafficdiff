@@ -53,7 +53,7 @@ from trafficdiff.noise import NoiseFilter
 from trafficdiff.observations import CREDENTIAL_HEADERS, passive_observations
 from trafficdiff.normalizer import Normalizer
 from trafficdiff.priority import PRIORITY_NOTE, rank
-from trafficdiff.redactor import Redactor
+from trafficdiff.redactor import REDACTION_FAILED, RedactionError, Redactor
 from trafficdiff.signals import (
     WRITE_METHODS,
     ReviewSignals,
@@ -117,6 +117,8 @@ def _repo(cfg: AppConfig) -> Iterator[Repository]:
         yield Repository(conn)
     except StorageError as exc:
         _fail(str(exc))
+    except sqlite3.Error as exc:  # type name only: driver messages are not shown
+        _fail(f"database error ({type(exc).__name__})")
     finally:
         conn.close()
 
@@ -189,22 +191,22 @@ def import_cmd(
                 result = import_capture(file, matcher, fmt)
             except CaptureImportError as exc:
                 _fail(str(exc))
-            endpoints: set[int] = set()
             kept = [ex for ex in result.exchanges if not noise.ignores_path(ex.path)]
             ignored = len(result.exchanges) - len(kept)
-            records = decompose_all(kept)  # GraphQL batches -> one record per operation
-            for raw in records:
-                # identifier values are hashed in memory before redaction; raw values never persist
-                ids = hashed_sightings(id_key, extract_identifiers(
-                    raw.response_body, markers, redactor.is_sensitive_key))
-                jwt_meta = extract_jwt_metadata(raw)  # structure only (alg, kid presence, claim key names)
-                ex = _annotate(redactor.redact_exchange(raw), id_key)  # Phase A before persistence
-                ex = ex.model_copy(update={"jwt_metadata": jwt_meta})
+            # Phase A for the whole file first, in memory: if any exchange cannot be
+            # redacted safely, nothing from this file is written (fail closed).
+            try:
+                prepared = _prepare_file(kept, redactor, id_key, markers)
+            except RedactionError as exc:
+                _fail(f"{Path(file).name}: {exc}")
+            endpoints: set[int] = set()
+            for ex, ids in prepared:
                 k = endpoint_key(ex)
                 eid = repo.upsert_endpoint(pid, k.method, k.host, k.path_template, k.query_keys, k.content_type)
                 endpoints.add(eid)
                 cid = repo.add_capture(pid, _capture_in(ex, label, result.source_file), endpoint_id=eid)
                 repo.add_sightings(pid, cid, ids)
+            records = prepared
             batch = f", {len(records)} records after GraphQL batch split" if len(records) != len(kept) else ""
             noisy = f", {ignored} ignored by noise rules" if ignored else ""
             typer.echo(
@@ -212,6 +214,37 @@ def import_cmd(
                 f"({len(endpoints)} endpoints; skipped {result.skipped_out_of_scope} out of scope, "
                 f"{result.skipped_invalid} invalid{noisy})"
             )
+
+
+Prepared = list[tuple[CapturedExchange, list[tuple[str, str, str]]]]
+
+
+def _prepare_file(
+    exchanges: list[CapturedExchange], redactor: Redactor, id_key: bytes, markers: list[str]
+) -> Prepared:
+    """Raw exchanges -> (Phase A-redacted exchange, identifier hashes), all in memory.
+
+    Everything that touches raw data (GraphQL batch split, identifier hashing,
+    JWT structure, redaction) runs here. Any unexpected error becomes a
+    `RedactionError` with a fixed message, raised outside the handler, so no
+    raw value can surface through an exception message or a chained traceback.
+    """
+    out: Prepared = []
+    failed = False
+    try:
+        for raw in decompose_all(exchanges):  # GraphQL batches -> one record per operation
+            # identifier values are hashed in memory before redaction; raw values never persist
+            ids = hashed_sightings(id_key, extract_identifiers(raw.response_body, markers, redactor.is_sensitive_key))
+            jwt_meta = extract_jwt_metadata(raw)  # structure only (alg, kid presence, claim key names)
+            ex = _annotate(redactor.redact_exchange(raw), id_key)  # Phase A before persistence
+            out.append((ex.model_copy(update={"jwt_metadata": jwt_meta}), ids))
+    except RedactionError:
+        failed = True
+    except Exception:  # noqa: BLE001 - fail closed on anything unexpected
+        failed = True
+    if failed:
+        raise RedactionError(REDACTION_FAILED)
+    return out
 
 
 def _annotate(ex: CapturedExchange, id_key: bytes) -> CapturedExchange:

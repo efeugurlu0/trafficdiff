@@ -131,6 +131,16 @@ def _b64_decode(token: str) -> str | None:
     return text
 
 
+REDACTION_FAILED = (
+    "Phase A redaction could not safely redact an exchange; the import was aborted and nothing "
+    "from this file was stored"
+)
+
+
+class RedactionError(RuntimeError):
+    """Phase A failed closed. The message is fixed and never contains captured data."""
+
+
 # Standard headers whose name matches a sensitive key word but whose value is a
 # plain boolean flag (kept so CORS can be observed); any other value is redacted.
 BOOLEAN_FLAG_HEADERS = frozenset({"access-control-allow-credentials"})
@@ -158,9 +168,35 @@ class Redactor:
     # -- public API ---------------------------------------------------------
 
     def redact_exchange(self, ex: CapturedExchange) -> CapturedExchange:
-        for name in self.cfg.placeholder_order.phase_a_redactor:
-            ex = self._steps[name](ex)
+        """Phase A, fail closed: any error or a failed post-check raises `RedactionError`.
+
+        The error message is fixed text: it never carries the exchange, the
+        original exception message or its traceback (which could hold raw data).
+        """
+        failed = False
+        try:
+            for name in self.cfg.placeholder_order.phase_a_redactor:
+                ex = self._steps[name](ex)
+            failed = not self.is_safely_redacted(ex)
+        except Exception:  # noqa: BLE001 - deliberately broad: fail closed
+            failed = True
+        if failed:  # raised outside the except block: no chained raw-data context
+            raise RedactionError(REDACTION_FAILED)
         return ex
+
+    def is_safely_redacted(self, ex: CapturedExchange) -> bool:
+        """Post-condition of Phase A: no JWT left anywhere, every sensitive header value replaced."""
+        texts = [ex.url, ex.path, ex.response_body or "", ex.request_body or ""]
+        for headers in (ex.request_headers, ex.response_headers):
+            for n, v in headers:
+                texts.append(v)
+                low = n.lower()
+                if low == "set-cookie":
+                    if v != COOKIE:
+                        return False
+                elif self.is_sensitive_header(n) and v != REDACTED and not _boolean_flag_header(n, v):
+                    return False
+        return not any(JWT_RE.search(t) for t in texts)
 
     def redact_all(self, exchanges: Iterable[CapturedExchange]) -> tuple[CapturedExchange, ...]:
         return tuple(self.redact_exchange(ex) for ex in exchanges)
