@@ -36,9 +36,10 @@ depend only on modules earlier in this list:
 | 5 | `redactor` | Phase A: security-critical redaction |
 | 6 | `normalizer` | Phase B: noise reduction and canonical form |
 | 7 | `differ` | Role A vs Role B structural diff and classification |
-| 8 | `dedup` | Deterministic signatures, evidence and occurrence counting |
-| 9 | `exporter` | Budgeted Markdown and JSON reports |
-| 10 | `cli` | Command surface; the only module that wires the others together |
+| 8 | `matrix` | Authorization Boundary Matrix: per-endpoint status observations |
+| 9 | `dedup` | Deterministic signatures, evidence and occurrence counting |
+| 10 | `exporter` | Budgeted Markdown and JSON reports (with a compact matrix section) |
+| 11 | `cli` | Command surface; the only module that wires the others together |
 
 Core logic has no CLI dependency, so other front ends (a read-only query tool,
 HAR producers, a ranker) can reuse it unchanged.
@@ -48,7 +49,8 @@ HAR producers, a ranker) can reuse it unchanged.
 ```
 import:  HAR ─▶ importer (scope filter) ─▶ redactor (Phase A) ─▶ storage + inventory
 diff:    storage ─▶ normalizer (Phase B) ─▶ differ ─▶ dedup ─▶ storage (anomalies)
-export:  storage ─▶ exporter ─▶ report file
+matrix:  storage ─▶ normalizer (Phase B) ─▶ matrix ─▶ stdout or file
+export:  storage ─▶ exporter (+ matrix) ─▶ report file
 ```
 
 Phase A runs **before** persistence, so the database holds only redacted captures.
@@ -97,11 +99,32 @@ redaction:
 |---|---|
 | `sensitive_headers` | `Authorization`, `Cookie`, `X-API-Key`, `Proxy-Authorization`, plus any header whose name contains a sensitive key, become `[REDACTED]` |
 | `set_cookie` | `Set-Cookie` is kept and its value becomes `[COOKIE]`, so cookie presence stays visible |
-| `sensitive_json_keys_pii` | Values under keys matching `password`, `secret`, `token`, `api_key`, `refresh_token`, `session` or `access_token` become `[REDACTED]`. This applies in JSON at any depth, in query strings and in `key=value` text. Emails become `[EMAIL]` and phone numbers become `[PHONE]`, including percent-encoded ones. |
+| `sensitive_json_keys_pii` | Values under sensitive keys become `[REDACTED]` (see below). This applies in JSON at any depth, in query strings, `x-www-form-urlencoded` and `key=value` text, `multipart/form-data` parts, header values and URL path segments. Emails become `[EMAIL]` and phone numbers become `[PHONE]`, including percent-encoded ones. |
 | `jwt` | Three-part base64url tokens whose header segment starts with `eyJ` become `[JWT]` |
 
 Only leaf values are replaced. Keys, nesting, array lengths and nulls are kept,
 so redacted payloads can still be diffed.
+
+**Sensitive keys.** The configured `sensitive_json_keys` plus a built-in set that
+config cannot remove: keys whose normalized form contains `password`, `passwd`,
+`secret`, `token`, `apikey`, `session`, `sessid`, `csrf`, `xsrf`, `credential`
+or `privatekey`, and keys with a whole word `sid`, `sess` or `pwd`. This covers
+`sid`, `jsessionid`, `phpsessid`, `asp.net_sessionid`, `connect.sid`, `xsrf`,
+`csrf`, `auth_token`, `access_token`, `refresh_token` and `id_token` without
+matching `side` or `assessment`.
+
+**Hardened inputs** (all inside step `sensitive_json_keys_pii`):
+- Stringified JSON inside a JSON string is parsed and redacted recursively. A
+  body too deep to parse or walk becomes `[REDACTED]` (fail closed).
+- Query and form keys are URL-decoded before matching; values are decoded up to
+  three layers and redacted recursively (e.g. a redirect URL carrying a token).
+- `multipart/form-data`: a part named by a sensitive key is blanked; other parts
+  are redacted according to their own content type.
+- `Basic`/`Bearer` credentials anywhere become `Basic [REDACTED]`. A base64 or
+  base64url token becomes `[REDACTED]` when it decodes to printable text that is
+  a `user:pass` pair, contains a JWT, or holds JSON/text with secrets or PII.
+  Binary data, hex IDs and UUIDs are left alone.
+- Request bodies are not captured by the importer, so they never reach SQLite.
 
 ### Phase B — normalizer (noise)
 
@@ -142,16 +165,55 @@ Array elements are compared through their merged schema, which is the union of
 keys and types across all elements. They are never compared one by one, so
 optional fields and page boundaries do not create noise.
 
+**Array edge cases.**
+- Nested arrays recurse one level per `[]` (`$.g[][]`), so `[[1]]` vs
+  `[[{"a": 1}]]` is an element schema change and `[[]]` vs `[[x]]` is rule (c).
+- Heterogeneous arrays compare the set of concrete element types
+  (`number|object|string`) and still compare the object and array members both
+  sides share.
+- `null` mixed with concrete elements is nullable noise. A position that is only
+  ever `null` in one role is reported (element: schema change; property of
+  object elements: `value_changed`).
+
+**Missing vs null vs empty.** A key's state is `absent`, `null`, `empty_string`,
+`empty_array`, `empty_object` or `present`, and change descriptors use these
+labels, so the three cases never share evidence:
+
+| Role A | Role B | Change |
+|---|---|---|
+| `{}` | `{"k": null}` | `null_vs_missing` (informational) |
+| `{}` | `{"k": ""}`, `{"k": {}}` | `key_presence` (`absent` / `empty_*`) |
+| `{}` | `{"k": []}` | `array_presence` (`absent` / `empty_array`) |
+| `{"k": null}` | `{"k": ""}`, `[]`, `{}` or a value | `value_changed` (`null` / `empty_*` or type) |
+| `{"k": ""}` | `{"k": "x"}` | `value_changed` (`empty_string` / `string`) |
+
 **Classification and confidence**
 
 | Change | Classification | Confidence |
 |---|---|---|
 | Array rules (a), (b), (c) | structural_anomaly | high |
 | Non-array key present in one role only; type mismatch | structural_anomaly | medium |
-| Status code, header presence, value change, body format, endpoint seen by one role only | informational_observation | low |
+| Status code, header presence, value change, missing vs null, body format, endpoint seen by one role only | informational_observation | low |
+| Any body difference when the roles' status classes differ (e.g. 200 vs 403) | informational_observation | low |
 
-A status code difference never makes a finding a `structural_anomaly` on its own.
-Diff summaries list paths and types, never values.
+A status code difference never makes a finding a `structural_anomaly`, and
+neither does an error body compared with a data body. Diff summaries list paths,
+types and state labels, never values.
+
+### Authorization Boundary Matrix
+
+`trafficdiff matrix` lists, per normalized endpoint (method included), the
+status of the first capture for each role, with one neutral observation:
+
+| Observation | Meaning |
+|---|---|
+| `same_status_review` | Same status in both roles; the response shape needs manual review |
+| `access_diverged` | One role 2xx, the other 401, 403 or 404 |
+| `status_diverged` | Any other status difference |
+| `role_a_only` / `role_b_only` | Endpoint captured for one role only |
+
+These are supporting observations. They are not stored as findings, do not
+affect classification, and never state that anything is exploitable.
 
 ## 6. Deduplication and review state
 
@@ -204,6 +266,13 @@ final file. When a budget is exceeded:
 - Reviewed records are excluded unless `--include-reviewed` is given.
 - Reports contain no timestamps. JSON is generated from objects, so it always parses.
 
+**Boundary matrix section.** By default the export appends the matrix (Markdown
+table, or `boundary_matrix` in JSON) for `--a/--b`, or for the single role pair
+recorded by `diff`. It may use at most 25% of the total budget, so findings keep
+the rest; rows that do not fit are dropped lowest priority first
+(`role_b_only`, `role_a_only`, `status_diverged`, `same_status_review`,
+`access_diverged`) and counted in the section's `omitted`. `--no-matrix` turns it off.
+
 ## 9. CLI
 
 ```text
@@ -211,7 +280,9 @@ trafficdiff init <project_name>
 trafficdiff import har <file.har> --project <name> --label <role_label>
 trafficdiff inventory --project <name>
 trafficdiff diff --project <name> --a <label_a> --b <label_b> [--endpoint <template>]
-trafficdiff export --project <name> --format md|json --budget 8000 [--include-reviewed] [-o <file>]
+trafficdiff matrix --project <name> --a <label_a> --b <label_b> [--format md|json] [-o <file>]
+trafficdiff export --project <name> --format md|json --budget 8000 [--include-reviewed]
+                   [--matrix|--no-matrix] [--a <label_a> --b <label_b>] [-o <file>]
 trafficdiff mark-reviewed <signature_id> --project <name>
 trafficdiff list --project <name> [--unreviewed]
 ```
@@ -248,8 +319,9 @@ resolved from the working directory.
 
 - Tests are offline and behaviour-driven with `pytest`. Each module has
   happy-path, edge-case and security-critical tests.
-- An end-to-end test scans the SQLite dump and both report formats to confirm
-  that no secret survives.
+- End-to-end tests scan the SQLite dump, both report formats and the matrix
+  output to confirm that no secret survives, across JSON, query, form,
+  multipart, base64 and session/CSRF key inputs.
 - Fixtures in `tests/fixtures/` are synthetic only: `har_valid.har`,
   `har_base64_valid.har`, `har_missing_content_text.har`,
   `har_corrupted_base64.har`, `scope_target_com.har`, `scope_evil_suffix.har`,
