@@ -9,6 +9,7 @@ any temporary file created during import/export.
 
 import base64
 import json
+import re
 import logging
 import shutil
 import sqlite3
@@ -207,7 +208,7 @@ def test_no_canary_anywhere_after_full_workflow_in_wal_mode(ws: Path, caplog: py
     assert list(Path(tempfile.gettempdir()).iterdir()) == []
 
 
-@pytest.mark.parametrize("where", ["redactor", "identifiers", "jwt", "batch"])
+@pytest.mark.parametrize("where", ["redactor", "identifiers", "jwt", "batch", "passive_facts"])
 def test_fail_closed_on_any_phase_a_error(ws: Path, monkeypatch: pytest.MonkeyPatch,
                                           caplog: pytest.LogCaptureFixture, where: str) -> None:
     caplog.set_level(logging.DEBUG)
@@ -221,6 +222,8 @@ def test_fail_closed_on_any_phase_a_error(ws: Path, monkeypatch: pytest.MonkeyPa
         monkeypatch.setattr(cli, "extract_identifiers", boom)
     elif where == "jwt":
         monkeypatch.setattr(cli, "extract_jwt_metadata", boom)
+    elif where == "passive_facts":
+        monkeypatch.setattr(cli, "extract_facts", boom)
     else:
         monkeypatch.setattr(cli, "decompose_all", boom)
     assert _run("init", "leak").exit_code == EXIT_OK
@@ -311,3 +314,38 @@ def test_skipped_entry_warnings_never_echo_values(ws: Path, caplog: pytest.LogCa
     r = _run("import", "bad.har", "-p", "leak", "-l", "admin")
     assert r.exit_code == EXIT_OK and "2 invalid" in r.output
     _scan("warnings", caplog.text)
+
+
+def test_v12_passive_engine_outputs_leak_nothing(ws: Path) -> None:
+    """v1.2: value-free passive facts in SQLite and every passive analyst output over the canary data."""
+    assert _run("init", "leak").exit_code == EXIT_OK
+    assert _run("import", "a.har", "-p", "leak", "-l", "admin").exit_code == EXIT_OK
+    assert _run("import", "b.xml", "-p", "leak", "-l", "member").exit_code == EXIT_OK
+    db = ws / ".trafficdiff" / "trafficdiff.db"
+    conn = sqlite3.connect(db)
+    facts = [r[0] for r in conn.execute("SELECT passive_facts FROM captures WHERE facts_version >= 1")]
+    conn.close()
+    assert facts and any(f != "{}" for f in facts)  # the extractor really ran on this data
+    _scan("passive_facts", "\n".join(facts))
+    outs = []
+    for args in (
+        ("status", "-p", "leak"), ("status", "-p", "leak", "--json", "--min-confidence", "low"),
+        ("export", "-p", "leak", "--profile", "claude", "--min-confidence", "low", "--limit", "500"),
+        ("export", "-p", "leak", "--profile", "claude", "-f", "json", "--min-confidence", "low", "--limit", "500"),
+    ):
+        r = _run(*args)
+        assert r.exit_code == EXIT_OK, (args, r.output)
+        outs.append(r.output)
+    ids = sorted(set(re.findall(r"\bps_[0-9a-f]{16}\b", "\n".join(outs))))
+    assert ids, "no passive findings on the canary data"
+    for fid in ids:
+        for extra in ((), ("--json",)):
+            r = _run("show", fid, "-p", "leak", *extra)
+            assert r.exit_code == EXIT_OK, r.output
+            outs.append(r.output)
+    r = _run("mark-reviewed", "-p", "leak", "--category", "cors", "--note", f"bearer {C['bearer']} {EMAIL}")
+    assert r.exit_code == EXIT_OK
+    outs.append(r.output)
+    for i, out in enumerate(outs):
+        _scan(f"passive output {i}", out)
+    _scan("sqlite db", db.read_bytes())

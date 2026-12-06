@@ -14,6 +14,8 @@ restarts, repeated exports, priority changes and `mark-reviewed` updates.
   resource hash, source / target role, replay and baseline status, baseline and
   structure comparison, neutral observation). Only results that received a
   response are findings; refused or unsent requests are not.
+- Passive findings (v1.2): `ps_` + 16 hex of SHA-256 over (version, finding type,
+  method, endpoint, parameter / header name); see `passive/engine.py`.
 
 Standard library only, so storage can use it during migrations.
 """
@@ -29,7 +31,8 @@ from typing import Any
 DIFF_PREFIX = "df_"
 REPLAY_PREFIX = "rp_"
 ID_HEX_LEN = 16
-FINDING_ID_RE = re.compile(r"^(df|rp)_[0-9a-f]{16}$")
+PASSIVE_PREFIX = "ps_"
+FINDING_ID_RE = re.compile(r"^(df|rp|ps)_[0-9a-f]{16}$")
 SIGNATURE_RE = re.compile(r"^[0-9a-f]{16}$")
 _REPLAY_MATERIAL_VERSION = "trafficdiff/replay-finding/v1"
 

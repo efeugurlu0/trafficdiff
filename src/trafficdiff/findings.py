@@ -1,8 +1,14 @@
-"""Unified analyst view of findings (v1.0): diff findings (`df_`) and replay findings (`rp_`).
+"""Unified analyst view of findings: diff (`df_`), replay (`rp_`) and passive (`ps_`, v1.2) findings.
 
 Read-only over storage: it never changes evidence. Review state comes from
 `anomalies.reviewed` (diff) or `finding_reviews.reviewed_at` (replay); notes from
-`finding_reviews`. Replay findings are only loaded with `include_replay`.
+`finding_reviews`. Replay findings are only loaded with `include_replay`. Passive
+findings (computed at read time by `passive.engine`) are loaded when settings are given;
+their review state also lives in `finding_reviews`.
+
+Categories: diff and replay findings are `authz`; passive findings are `ssrf`, `xss`,
+`cors` or `exposure`. `--min-confidence` applies to passive findings only (diff
+confidence has its own meaning and is never filtered by it).
 
 Order is deterministic: Review Priority R0 -> R3, then structural before
 informational, then occurrence count (desc), then finding_id.
@@ -32,6 +38,8 @@ from trafficdiff.differ import (
     VALUE_CHANGED,
 )
 from trafficdiff.finding_ids import normalize_finding_ref
+from trafficdiff.passive import rules as passive_rules
+from trafficdiff.passive.engine import PassiveFinding, PassiveResult, PassiveSettings, passive_findings
 from trafficdiff.priority import PRIORITIES, rank
 from trafficdiff.replay.outcome import OBSERVATIONS
 from trafficdiff.storage import AnomalyRow, Repository, legacy_priority
@@ -46,13 +54,14 @@ REPLAY_SIGNAL_TYPES = (
     *OBSERVATIONS, "same_status_review", "access_diverged", "status_diverged", "structure_same",
     "structure_diverged",
 )
-SIGNAL_TYPES = tuple(dict.fromkeys((*DIFF_SIGNAL_TYPES, *REPLAY_SIGNAL_TYPES)))
+SIGNAL_TYPES = tuple(dict.fromkeys((*DIFF_SIGNAL_TYPES, *REPLAY_SIGNAL_TYPES, *passive_rules.PASSIVE_TYPES)))
+CATEGORY_CHOICES = (*passive_rules.CATEGORIES, "all")
 
 
 @dataclass(frozen=True, slots=True)
 class Finding:
     finding_id: str
-    kind: str                        # "diff" | "replay"
+    kind: str                        # "diff" | "replay" | "passive"
     review_priority: str
     method: str
     endpoint: str                    # host + path template (diff) or path template (replay)
@@ -76,6 +85,10 @@ class Finding:
     @property
     def structural(self) -> bool:
         return self.classification == "structural_anomaly"
+
+    @property
+    def category(self) -> str:
+        return self.source.category if self.kind == "passive" else "authz"
 
     def sort_key(self) -> tuple[int, int, int, str]:
         return (rank(self.review_priority), 0 if self.structural else 1, -self.occurrence_count, self.finding_id)
@@ -131,7 +144,24 @@ def from_replay(rows: Sequence[dict[str, Any]], review: tuple[str | None, str | 
     )
 
 
-def load_findings(repo: Repository, project_id: int, include_replay: bool = False) -> list[Finding]:
+def from_passive(p: PassiveFinding, review: tuple[str | None, str | None] | None) -> Finding:
+    reviewed_at, note = review if review is not None else (None, None)
+    return Finding(
+        finding_id=p.finding_id, kind="passive", review_priority=p.review_priority, method=p.method,
+        endpoint=p.endpoint, baseline_role=",".join(p.roles), compared_role="-", classification=p.finding_type,
+        confidence=p.confidence, signal_types=(p.finding_type,), diff_paths=(), baseline_status=None,
+        compared_status=None, occurrence_count=p.occurrence_count, reviewed=reviewed_at is not None,
+        reviewed_at=reviewed_at, note=note, tags=endpoint_tags(p.endpoint) if p.method != "*" else (),
+        source=p,
+    )
+
+
+def load_passive(repo: Repository, project_id: int, settings: PassiveSettings) -> PassiveResult:
+    return passive_findings(repo.list_captures(project_id), settings)
+
+
+def load_findings(repo: Repository, project_id: int, include_replay: bool = False,
+                  passive: PassiveSettings | PassiveResult | None = None) -> list[Finding]:
     reviews = repo.list_finding_reviews(project_id)
     out = [from_anomaly(r, reviews.get(r.finding_id, (None, None))[1])
            for r in repo.list_anomalies(project_id, include_reviewed=True)]
@@ -140,6 +170,9 @@ def load_findings(repo: Repository, project_id: int, include_replay: bool = Fals
         for row in repo.list_replay_findings(project_id):  # latest run first
             grouped.setdefault(str(row["finding_id"]), []).append(row)
         out += [from_replay(rows, reviews.get(fid)) for fid, rows in grouped.items()]
+    if passive is not None:
+        result = passive if isinstance(passive, PassiveResult) else load_passive(repo, project_id, passive)
+        out += [from_passive(p, reviews.get(p.finding_id)) for p in result.findings]
     return sorted(out, key=Finding.sort_key)
 
 
@@ -167,12 +200,38 @@ def parse_signal_types(value: str | None) -> tuple[str, ...] | None:
     return items
 
 
+def parse_categories(value: str | None) -> tuple[str, ...] | None:
+    """`all` (or nothing) -> None (no filter); else a tuple of categories."""
+    if value is None:
+        return None
+    items = tuple(dict.fromkeys(c.strip().lower() for c in value.split(",") if c.strip()))
+    bad = [c for c in items if c not in CATEGORY_CHOICES]
+    if not items or bad:
+        raise SelectionError(f"--category takes a comma-separated list of {'|'.join(CATEGORY_CHOICES)}")
+    return None if "all" in items else items
+
+
+def parse_confidence(value: str | None) -> str:
+    v = (value or "medium").strip().lower()
+    if v not in passive_rules.CONFIDENCES:
+        raise SelectionError(f"--min-confidence must be one of {', '.join(passive_rules.CONFIDENCES)}")
+    return v
+
+
+def confidence_ok(f: Finding, min_confidence: str | None) -> bool:
+    """Passive findings below `min_confidence` are hidden; diff / replay findings never are."""
+    if min_confidence is None or f.kind != "passive":
+        return True
+    return passive_rules.CONFIDENCE_RANK[f.confidence] <= passive_rules.CONFIDENCE_RANK[min_confidence]
+
+
 def parse_refs(refs: Iterable[str]) -> tuple[str, ...]:
     out: list[str] = []
     for ref in refs:
         fid = normalize_finding_ref(ref)
         if fid is None:
-            raise SelectionError(f"malformed finding id {ref!r} (expected df_/rp_ + 16 hex, or a 16-hex signature)")
+            raise SelectionError(
+                f"malformed finding id {ref!r} (expected df_/rp_/ps_ + 16 hex, or a 16-hex signature)")
         out.append(fid)
     return tuple(dict.fromkeys(out))
 
@@ -184,7 +243,8 @@ def endpoint_matches(f: Finding, pattern: str) -> bool:
 
 def select(findings: Iterable[Finding], *, ids: Sequence[str] = (), endpoint: str | None = None,
            priorities: Sequence[str] | None = None, signal_types: Sequence[str] | None = None,
-           unreviewed_only: bool = False) -> list[Finding]:
+           unreviewed_only: bool = False, categories: Sequence[str] | None = None,
+           min_confidence: str | None = None) -> list[Finding]:
     """AND of every given selector; order of the input is kept."""
     wanted = set(ids)
     out = []
@@ -198,6 +258,10 @@ def select(findings: Iterable[Finding], *, ids: Sequence[str] = (), endpoint: st
         if signal_types is not None and not set(signal_types) & set(f.signal_types):
             continue
         if unreviewed_only and f.reviewed:
+            continue
+        if categories is not None and f.category not in categories:
+            continue
+        if not confidence_ok(f, min_confidence):
             continue
         out.append(f)
     return out

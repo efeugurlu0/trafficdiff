@@ -75,6 +75,8 @@ from trafficdiff.matrix import (
 )
 from trafficdiff.jwtmeta import extract_jwt_metadata
 from trafficdiff.passive.facts import extract_facts
+from trafficdiff.passive import rules as passive_rules
+from trafficdiff.passive.engine import PassiveResult, PassiveSettings
 from trafficdiff.passive.rules import FACTS_VERSION
 from trafficdiff.noise import NoiseFilter
 from trafficdiff.observations import CREDENTIAL_HEADERS, passive_observations
@@ -389,6 +391,10 @@ def _first_by_key(items: tuple[CapturedExchange, ...]) -> dict[EndpointKey, Capt
 
 IncludeReplayOpt = Annotated[bool, typer.Option(
     "--include-replay", help="Also read stored replay responses (v0.4); they come first for their role.")]
+CategoryOpt = Annotated[str | None, typer.Option(
+    "--category", help="v1.2: authz|ssrf|xss|cors|exposure|all (comma list allowed; default all).")]
+MinConfidenceOpt = Annotated[str | None, typer.Option(
+    "--min-confidence", help="v1.2: hide passive findings below low|medium|high (default medium).")]
 RolesOpt = Annotated[str | None, typer.Option(
     "--roles", help="Comma-separated auth contexts for the N-role matrix (e.g. admin,member,guest,unauth); "
                     "`all` = every role label in the project.")]
@@ -600,6 +606,8 @@ def export(
         "--priority", help="[--profile claude] Only these priorities, e.g. R0,R1.")] = None,
     unreviewed_only: Annotated[bool, typer.Option(
         "--unreviewed-only", help="[--profile claude] Hide reviewed findings.")] = False,
+    category: CategoryOpt = None,
+    min_confidence: MinConfidenceOpt = None,
 ) -> None:
     """Write a budgeted, redacted md/json report to disk (sorted by Review Priority, R0 first).
 
@@ -615,10 +623,12 @@ def export(
         if budget is not None or include_reviewed or a is not None or b is not None or roles is not None:
             _fail("--budget, --include-reviewed, --a/--b and --roles apply to the legacy export only", EXIT_USAGE)
         _claude_export(cfg, project, fmt, output, limit or briefing.DEFAULT_LIMIT, priority, unreviewed_only,
-                       include_replay)
+                       include_replay, category, min_confidence)
         return
-    if limit is not None or priority is not None or unreviewed_only:
-        _fail("--limit, --priority and --unreviewed-only need --profile claude", EXIT_USAGE)
+    if limit is not None or priority is not None or unreviewed_only or category is not None \
+            or min_confidence is not None:
+        _fail("--limit, --priority, --unreviewed-only, --category and --min-confidence need --profile claude",
+              EXIT_USAGE)
     if (a is None) != (b is None) or (a is not None and a == b):
         _fail("--a and --b must be given together and differ", EXIT_USAGE)
     total = budget if budget is not None else cfg.export.budget
@@ -657,7 +667,7 @@ def mark_reviewed(
     ctx: typer.Context,
     project: ProjectOpt,
     finding_ids: Annotated[list[str] | None, typer.Argument(
-        help="Finding IDs (df_/rp_ + 16 hex) or legacy 16-char signature ids.", show_default=False)] = None,
+        help="Finding IDs (df_/rp_/ps_ + 16 hex) or legacy 16-char signature ids.", show_default=False)] = None,
     endpoint: Annotated[str | None, typer.Option(
         "--endpoint", help="Endpoint template or glob, e.g. '/api/users/{id}' or '*/admin/*'.")] = None,
     priority: Annotated[str | None, typer.Option("--priority", help="Only these priorities, e.g. R2,R3.")] = None,
@@ -667,33 +677,38 @@ def mark_reviewed(
     note: Annotated[str | None, typer.Option("--note", help="Review note (secret-redacted before storage).")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the exact matches; change nothing.")] = False,
     include_replay: IncludeReplayOpt = False,
+    category: CategoryOpt = None,
+    min_confidence: MinConfidenceOpt = None,
 ) -> None:
     """Mark findings reviewed by ID and/or filters (AND). Deterministic and idempotent."""
     cfg = _config(ctx)
     ids_in = finding_ids or []
     legacy = (len(ids_in) == 1 and endpoint is None and priority is None and signal_type is None
-              and note is None and not dry_run and not include_replay)
+              and note is None and not dry_run and not include_replay and category is None)
+    cats, min_conf = _selection_args(category, min_confidence)
     try:
         ids = findings_mod.parse_refs(ids_in)
         prios = findings_mod.parse_priorities(priority)
         signals = findings_mod.parse_signal_types(signal_type)
     except findings_mod.SelectionError as exc:
         _fail(str(exc), EXIT_USAGE)
-    if not ids and endpoint is None and prios is None and signals is None:
-        _fail("give finding IDs and/or --endpoint / --priority / --signal-type (nothing is marked by default)",
-              EXIT_USAGE)
+    if not ids and endpoint is None and prios is None and signals is None and cats is None:
+        _fail("give finding IDs and/or --endpoint / --priority / --signal-type / --category "
+              "(nothing is marked by default)", EXIT_USAGE)
     if any(i.startswith("rp_") for i in ids) and not include_replay:
         _fail("replay finding IDs (rp_) need --include-replay", EXIT_USAGE)
     clean_note = triage.redact_note(note, Redactor(cfg.redaction)) if note is not None else None
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
-        every = findings_mod.load_findings(repo, pid, include_replay)
+        every, _ = _load_all(cfg, repo, pid, include_replay)
         known = {f.finding_id for f in every}
         unknown = [i for i in ids if i not in known]
         if unknown:
             what = "signature_id" if legacy and len(ids_in[0].strip()) == 16 else "finding id"
             _fail(f"unknown {what} {(ids_in[0] if legacy else ', '.join(unknown))!r} in project {project!r}")
-        selected = findings_mod.select(every, ids=ids, endpoint=endpoint, priorities=prios, signal_types=signals)
+        # explicit IDs are honoured whatever their confidence; filters see what status / export show
+        selected = findings_mod.select(every, ids=ids, endpoint=endpoint, priorities=prios, signal_types=signals,
+                                       categories=cats, min_confidence=None if ids else min_conf)
         p = triage.plan(selected, clean_note)
         if not dry_run:
             triage.apply(repo, pid, p)
@@ -743,35 +758,91 @@ def _context(cfg: AppConfig, repo: Repository, pid: int, project: str, include_r
     )
 
 
+def _passive_settings(cfg: AppConfig) -> PassiveSettings | None:
+    p = cfg.passive
+    if not p.enabled:
+        return None
+    fields = tuple(dict.fromkeys((*passive_rules.PRIVILEGE_FIELDS, *cfg.signals.mass_assignment_fields,
+                                 *p.privilege_fields)))
+    return PassiveSettings(
+        trusted_origins=frozenset(p.trusted_origins),
+        ignore_params=frozenset(passive_rules.norm_name(x) for x in p.ignore_params),
+        jwt_max_lifetime=p.jwt_max_lifetime, privilege_fields=fields, max_per_type=p.max_per_type,
+    )
+
+
+def _selection_args(category: str | None, min_confidence: str | None) -> tuple[tuple[str, ...] | None, str]:
+    try:
+        return findings_mod.parse_categories(category), findings_mod.parse_confidence(min_confidence)
+    except findings_mod.SelectionError as exc:
+        _fail(str(exc), EXIT_USAGE)
+
+
+def _load_all(cfg: AppConfig, repo: Repository, pid: int, include_replay: bool
+              ) -> tuple[list[findings_mod.Finding], PassiveResult | None]:
+    settings = _passive_settings(cfg)
+    result = findings_mod.load_passive(repo, pid, settings) if settings is not None else None
+    return findings_mod.load_findings(repo, pid, include_replay, result), result
+
+
+def _passive_view(result: PassiveResult | None, every: list[findings_mod.Finding], cats: tuple[str, ...] | None,
+                  min_conf: str) -> briefing.PassiveView | None:
+    if result is None:
+        return None
+    in_cat = findings_mod.select(every, categories=cats)
+    hidden = sum(1 for f in in_cat if f.kind == "passive" and not findings_mod.confidence_ok(f, min_conf))
+    explicit = cats is not None and any(c != "authz" for c in cats)
+    shown_result = result if cats is None or explicit else PassiveResult((), {}, result.captures_without_facts)
+    return briefing.PassiveView(shown_result, cats, min_conf, hidden, explicit)
+
+
+def _filters(base: dict[str, object], cats: tuple[str, ...] | None, min_conf: str) -> dict[str, object]:
+    """v1.1 filter keys, plus the v1.2 ones only when they differ from the defaults."""
+    out = dict(base)
+    if cats is not None:
+        out["category"] = ",".join(cats)
+    if min_conf != "medium":
+        out["min_confidence"] = min_conf
+    return out
+
+
 @app.command()
 def status(
     ctx: typer.Context,
     project: ProjectOpt,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
     include_replay: IncludeReplayOpt = False,
+    category: CategoryOpt = None,
+    min_confidence: MinConfidenceOpt = None,
 ) -> None:
     """Layer 1: compact project dashboard (counts and finding IDs only; never bodies or evidence)."""
     cfg = _config(ctx)
+    cats, min_conf = _selection_args(category, min_confidence)
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
         c = _context(cfg, repo, pid, project, include_replay)
-        data = briefing.status_data(c, findings_mod.load_findings(repo, pid, include_replay))
+        every, result = _load_all(cfg, repo, pid, include_replay)
+        chosen = findings_mod.select(every, categories=cats, min_confidence=min_conf)
+        data = briefing.status_data(c, chosen, _passive_view(result, every, cats, min_conf))
     typer.echo(briefing.render_status_json(data) if as_json else briefing.render_status_text(data))
 
 
 def _claude_export(cfg: AppConfig, project: str, fmt: str, output: Path | None, limit: int,
-                   priority: str | None, unreviewed_only: bool, include_replay: bool) -> None:
+                   priority: str | None, unreviewed_only: bool, include_replay: bool,
+                   category: str | None = None, min_confidence: str | None = None) -> None:
     try:
         prios = findings_mod.parse_priorities(priority)
     except findings_mod.SelectionError as exc:
         _fail(str(exc), EXIT_USAGE)
+    cats, min_conf = _selection_args(category, min_confidence)
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
         c = _context(cfg, repo, pid, project, include_replay)
-        every = findings_mod.load_findings(repo, pid, include_replay)
-        chosen = findings_mod.select(every, priorities=prios, unreviewed_only=unreviewed_only)
-        filters = {"priority": ",".join(prios) if prios else None, "unreviewed_only": unreviewed_only,
-                   "include_replay": include_replay, "limit": limit}
+        every, _ = _load_all(cfg, repo, pid, include_replay)
+        every = findings_mod.select(every, min_confidence=min_conf)
+        chosen = findings_mod.select(every, priorities=prios, unreviewed_only=unreviewed_only, categories=cats)
+        filters = _filters({"priority": ",".join(prios) if prios else None, "unreviewed_only": unreviewed_only,
+                            "include_replay": include_replay, "limit": limit}, cats, min_conf)
         data = briefing.briefing_data(c, every, chosen, limit, filters)
     text = briefing.render_briefing_json(data) if fmt == "json" else briefing.render_briefing_md(data)
     if output is None:
@@ -787,7 +858,8 @@ def _claude_export(cfg: AppConfig, project: str, fmt: str, output: Path | None, 
 @app.command()
 def show(
     ctx: typer.Context,
-    finding_id: Annotated[str, typer.Argument(help="Finding ID (df_/rp_ + 16 hex) or a 16-char signature id.")],
+    finding_id: Annotated[str, typer.Argument(
+        help="Finding ID (df_/rp_/ps_ + 16 hex) or a 16-char signature id.")],
     project: ProjectOpt,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
     include_replay: IncludeReplayOpt = False,
@@ -802,7 +874,7 @@ def show(
         _fail("replay finding IDs (rp_) need --include-replay", EXIT_USAGE)
     with _repo(cfg) as repo:
         pid = repo.require_project(project)
-        found = briefing.find_one(findings_mod.load_findings(repo, pid, include_replay), fid)
+        found = briefing.find_one(_load_all(cfg, repo, pid, include_replay)[0], fid)
         if found is None:
             _fail(f"unknown finding id {finding_id!r} in project {project!r}")
         data = briefing.show_data(_context(cfg, repo, pid, project, include_replay), found)

@@ -11,6 +11,10 @@
   CORS / Cache / JWT observations for that endpoint, concrete-resource-hash
   linkage (12-char keyed prefixes), review note, `curl` + raw HTTP templates.
 
+Passive findings (`ps_`, v1.2) get their own compact record and `show` view: type,
+category, confidence, parameter / header name, value-free evidence and a manual
+verification hint.
+
 Everything is read from already redacted storage and passes a last JWT / email
 guard. Nothing here is a vulnerability verdict.
 """
@@ -29,6 +33,9 @@ from trafficdiff.identity import RESOURCE_REF_LEN, _is_id
 from trafficdiff.importer import CapturedExchange
 from trafficdiff.inventory import endpoint_key
 from trafficdiff.observations import passive_observations
+from trafficdiff.passive.engine import NOTE as PASSIVE_NOTE
+from trafficdiff.passive.engine import PassiveResult
+from trafficdiff.passive.rules import CATEGORIES
 from trafficdiff.priority import PRIORITIES, PRIORITY_NOTE, is_unauthenticated
 from trafficdiff.redactor import EMAIL, EMAIL_RE, JWT, JWT_RE, Redactor
 from trafficdiff.replay.outcome import NOTE as REPLAY_NOTE
@@ -47,6 +54,25 @@ EXPORT_NOTE_LEN = 120
 SHAPE_NODES = 250
 SHAPE_DEPTH = 6
 SHAPE_KEYS = 30
+PASSIVE_SHARE = 0.4   # max share of claude-briefing slots for passive findings while authz findings wait
+PASSIVE_LIMITATIONS = (
+    "Passive signal from captured traffic only: no request was sent to confirm it. Facts are value-free "
+    "(names, kinds, pattern IDs); open the original capture locally to see the values."
+)
+
+
+@dataclass(frozen=True)
+class PassiveView:
+    """What the passive engine produced and how it was filtered (for `status`)."""
+
+    result: PassiveResult
+    categories: tuple[str, ...] | None
+    min_confidence: str
+    hidden: int = 0          # passive findings hidden by --min-confidence
+    explicit: bool = False   # a passive category was asked for explicitly
+
+    def visible(self, findings: Sequence[Finding]) -> bool:
+        return self.explicit or bool(self.result.findings)
 
 
 def guard(text: str) -> str:
@@ -101,8 +127,14 @@ class Context:
         return out
 
     def template_for(self, f: Finding, captures: Mapping[str, Sequence[CaptureRow]] | None = None) -> Templates:
-        captures = captures if captures is not None else self.endpoint_captures(f)
         row: CaptureRow | None = None
+        role_label = f.compared_role
+        if f.kind == "passive":
+            captures = {}
+            ids = f.source.capture_ids
+            row = self.repo.get_capture(self.project_id, ids[0]) if ids else None
+            role_label = row.role_label if row is not None else f.baseline_role.split(",")[0]
+        captures = captures if captures is not None else self.endpoint_captures(f)
         if f.kind == "replay" and isinstance(f.source, dict) and f.source.get("baseline_capture_id"):
             row = self.repo.get_capture(self.project_id, int(f.source["baseline_capture_id"]))
         if row is None:
@@ -110,12 +142,12 @@ class Context:
                 if captures.get(role):
                     row = captures[role][0]
                     break
-        unauth = is_unauthenticated(f.compared_role, self.unauth_roles)
+        unauth = is_unauthenticated(role_label, self.unauth_roles)
         if row is None:
             host = f.endpoint.split("/", 1)[0] if f.kind == "diff" else ""
             inp = TemplateInput(method=f.method, url=f"https://{host}" if host else "",
                                 path_template=path_of(f.endpoint.partition("::")[0]) or "/",
-                                graphql_operation=f.operation, role=f.compared_role, unauthenticated=unauth,
+                                graphql_operation=f.operation, role=role_label, unauthenticated=unauth,
                                 forbidden=self.forbidden)
         else:
             creds = tuple(n for n, _ in row.request_headers if n.lower() in self.credential_headers)
@@ -125,7 +157,7 @@ class Context:
             inp = TemplateInput(method=row.method, url=row.url, path_template=row.path, query_keys=row.query_keys,
                                 request_key_paths=row.request_key_paths, content_type=ctype,
                                 graphql_operation=row.graphql_operation, credential_headers=creds,
-                                role=f.compared_role, unauthenticated=unauth, forbidden=self.forbidden)
+                                role=role_label, unauthenticated=unauth, forbidden=self.forbidden)
         return build_templates(inp, self.redactor)
 
     def linkage(self, f: Finding, captures: Mapping[str, Sequence[CaptureRow]] | None = None) -> dict[str, Any]:
@@ -149,7 +181,9 @@ class Context:
 
 # --- Layer 1: status -------------------------------------------------------------------------
 
-def status_data(ctx: Context, findings: Sequence[Finding]) -> dict[str, Any]:
+def status_data(ctx: Context, findings: Sequence[Finding], passive: PassiveView | None = None) -> dict[str, Any]:
+    """`passive` adds the v1.2 `by_category` / `passive` keys (only when there is something to say,
+    so v1.1 outputs stay byte-identical for projects without passive findings)."""
     repo, pid = ctx.repo, ctx.project_id
     roles = repo.role_counts(pid)
     by_priority: dict[str, dict[str, int]] = {p: {"total": 0, "unreviewed": 0} for p in PRIORITIES}
@@ -174,13 +208,33 @@ def status_data(ctx: Context, findings: Sequence[Finding]) -> dict[str, Any]:
                 "sent": last["sent"], "refused": last["refused"], "errors": last["errors"],
                 "stop_reason": last["stop_reason"]},
         }
-    return {
+    data: dict[str, Any] = {
         "schema": STATUS_SCHEMA, "project": ctx.project,
         "roles": roles, "requests": sum(roles.values()), "endpoints": len(repo.list_endpoints(pid)),
         "findings": {"total": len(findings), "unreviewed": unreviewed, "reviewed": len(findings) - unreviewed,
                      "by_priority": by_priority},
         "top_unreviewed": top, "replay": replay, "note": PRIORITY_NOTE,
     }
+    if passive is not None and passive.visible(findings):
+        by_cat: dict[str, dict[str, int]] = {c: {"total": 0, "unreviewed": 0} for c in CATEGORIES}
+        for f in findings:
+            b = by_cat.setdefault(f.category, {"total": 0, "unreviewed": 0})
+            b["total"] += 1
+            b["unreviewed"] += 0 if f.reviewed else 1
+        top_passive = [{"finding_id": f.finding_id, "review_priority": f.review_priority,
+                        "finding_type": f.classification}
+                       for f in findings if f.kind == "passive" and not f.reviewed and f.confidence == "high"]
+        data["by_category"] = by_cat
+        data["passive"] = {
+            "categories": list(passive.categories) if passive.categories else ["all"],
+            "min_confidence": passive.min_confidence,
+            "hidden_below_min_confidence": passive.hidden,
+            "omitted_by_type_cap": passive.result.omitted_by_type,
+            "captures_without_facts": passive.result.captures_without_facts,
+            "top_unreviewed_high": top_passive[:TOP_REFS],
+            "note": PASSIVE_NOTE,
+        }
+    return data
 
 
 def render_status_text(d: Mapping[str, Any]) -> str:
@@ -195,6 +249,17 @@ def render_status_text(d: Mapping[str, Any]) -> str:
         "top unreviewed R0/R1: " + (" ".join(f"{t['finding_id']}({t['review_priority']})"
                                              for t in d["top_unreviewed"]) or "none"),
     ]
+    if "passive" in d:
+        ps = d["passive"]
+        lines.append("categories (total/unreviewed): " + "  ".join(
+            f"{c} {v['total']}/{v['unreviewed']}" for c, v in d["by_category"].items()))
+        hidden = f"; {ps['hidden_below_min_confidence']} below {ps['min_confidence']} confidence hidden" \
+            if ps["hidden_below_min_confidence"] else ""
+        lines.append("top unreviewed passive (high confidence): " + (" ".join(
+            f"{t['finding_id']}({t['finding_type']})" for t in ps["top_unreviewed_high"]) or "none") + hidden)
+        if ps["captures_without_facts"]:
+            lines.append(f"passive: {ps['captures_without_facts']} captures were imported before v1.2; re-import "
+                         "them for parameter, reflection, cookie, JWT and exposure signals")
     rp = d["replay"]
     if rp["hidden"]:
         if rp["runs"]:
@@ -224,7 +289,21 @@ def _signals_only(f: Finding) -> list[str]:
     return [s for s in f.signal_types if s not in ("structural_anomaly", "informational_observation")]
 
 
+def passive_record(f: Finding) -> dict[str, Any]:
+    p = f.source
+    note = f.note if f.note is None or len(f.note) <= EXPORT_NOTE_LEN else f.note[:EXPORT_NOTE_LEN] + "..."
+    return {
+        "finding_id": f.finding_id, "review_priority": f.review_priority, "kind": "passive",
+        "category": p.category, "finding_type": p.finding_type, "confidence": p.confidence,
+        "method": f.method, "endpoint": f.endpoint, "name": p.name, "detail": p.detail,
+        "roles": list(p.roles), "occurrences": f.occurrence_count, "reviewed": f.reviewed, "note": note,
+        "verify": p.verify_hint,
+    }
+
+
 def briefing_record(ctx: Context, f: Finding) -> dict[str, Any]:
+    if f.kind == "passive":
+        return passive_record(f)
     captures = ctx.endpoint_captures(f)
     paths = [safe_json_path(p) for p in f.diff_paths]
     link = ctx.linkage(f, captures)
@@ -247,10 +326,26 @@ def briefing_record(ctx: Context, f: Finding) -> dict[str, Any]:
     }
 
 
+def pick(selected: Sequence[Finding], limit: int) -> tuple[list[Finding], list[Finding]]:
+    """Priority order, but passive findings take at most PASSIVE_SHARE of the slots while authorization
+    findings are waiting (they may fill slots authorization findings cannot use)."""
+    n_authz = sum(1 for f in selected if f.kind != "passive")
+    passive_cap = max(int(limit * PASSIVE_SHARE), limit - n_authz)
+    shown: list[Finding] = []
+    rest: list[Finding] = []
+    n_passive = 0
+    for f in selected:
+        if len(shown) >= limit or (f.kind == "passive" and n_passive >= passive_cap):
+            rest.append(f)
+            continue
+        n_passive += f.kind == "passive"
+        shown.append(f)
+    return shown, rest
+
+
 def briefing_data(ctx: Context, all_findings: Sequence[Finding], selected: Sequence[Finding], limit: int,
                   filters: Mapping[str, Any]) -> dict[str, Any]:
-    shown = list(selected[:limit])
-    rest = selected[limit:]
+    shown, rest = pick(selected, limit)
     remaining = {p: sum(1 for f in rest if f.review_priority == p) for p in PRIORITIES}
     return {
         "schema": BRIEFING_SCHEMA, "project": ctx.project, "note": f"{PRIORITY_NOTE} {VERDICT_NOTE}",
@@ -282,6 +377,16 @@ def render_briefing_md(d: Mapping[str, Any]) -> str:
     if not d["findings"]:
         out.append("No findings match.")
     for i, r in enumerate(d["findings"], 1):
+        if r["kind"] == "passive":
+            review = "reviewed" if r["reviewed"] else "open"
+            out.append(f"## {i}. {r['finding_id']} {r['review_priority']} {r['method']} {r['endpoint']}")
+            out.append(f"- {r['finding_type']} ({r['category']}, {r['confidence']}); `{r['name']}`; "
+                       f"roles {','.join(r['roles'])}; x{r['occurrences']}; {review}")
+            out.append(f"- {r['detail']}")
+            if r["note"]:
+                out.append(f"- note: {r['note']}")
+            out += [f"- verify: {r['verify']}", ""]
+            continue
         tags = ",".join(r["tags"]) or "-"
         review = "reviewed" if r["reviewed"] else "open"
         out.append(f"## {i}. {r['finding_id']} {r['review_priority']} {r['method']} {r['endpoint']}")
@@ -409,7 +514,57 @@ def _observations(ctx: Context, f: Finding, captures: Mapping[str, Sequence[Capt
     return [o.to_dict() for o in obs]
 
 
+def show_passive_data(ctx: Context, f: Finding) -> dict[str, Any]:
+    p = f.source
+    sample = ctx.repo.get_capture(ctx.project_id, p.capture_ids[0]) if p.capture_ids else None
+    obs: list[dict[str, Any]] = []
+    if p.method != "*":
+        obs = _observations(ctx, f, ctx.endpoint_captures(f))
+    return {
+        "schema": SHOW_SCHEMA, "project": ctx.project, "finding_id": f.finding_id, "kind": "passive",
+        "review_priority": f.review_priority, "category": p.category, "finding_type": p.finding_type,
+        "confidence": p.confidence, "method": f.method, "endpoint": f.endpoint, "name": p.name,
+        "detail": p.detail, "evidence": p.evidence, "roles": list(p.roles), "occurrences": f.occurrence_count,
+        "sample_capture_ids": list(p.capture_ids),
+        "sample_response": _capture_view(sample),
+        "passive_observations": obs,
+        "review": {"reviewed": f.reviewed, "reviewed_at": f.reviewed_at, "note": f.note},
+        "verify": p.verify_hint,
+        "verification_template": ctx.template_for(f).to_dict(),
+        "limitations": PASSIVE_LIMITATIONS, "note": f"{PRIORITY_NOTE} {VERDICT_NOTE}",
+    }
+
+
+def render_show_passive_text(d: Mapping[str, Any]) -> str:
+    rev = d["review"]
+    lines = [
+        f"finding {d['finding_id']} (passive) {d['review_priority']} {d['method']} {d['endpoint']}",
+        f"type: {d['finding_type']} ({d['category']}); confidence: {d['confidence']}; name: {d['name']}",
+        f"roles: {', '.join(d['roles']) or '-'}; seen x{d['occurrences']}; sample captures: "
+        + (" ".join(f"#{i}" for i in d["sample_capture_ids"]) or "-"),
+        "review: " + (f"reviewed at {rev['reviewed_at']}" if rev["reviewed"] else "open")
+        + (f"; note: {rev['note']}" if rev["note"] else ""),
+        "", f"signal: {d['detail']}", "evidence (value-free):",
+        *(f"  {k}: {', '.join(v)}" for k, v in d["evidence"].items()),
+    ]
+    v = d["sample_response"]
+    if v is not None:
+        lines += ["", "sample response (values replaced by JSON types):",
+                  f"  status {v['status']}, headers {', '.join(v['header_names']) or '-'}",
+                  f"  {_json_compact(v['structure'])}"]
+    if d["passive_observations"]:
+        lines += ["", "passive observations:"]
+        lines += [f"  - [{o['review_priority']}] {o['check']} {o['endpoint']} ({', '.join(o['auth_contexts'])})"
+                  + (f": {o['detail']}" if o["detail"] else "") for o in d["passive_observations"]]
+    tpl = d["verification_template"]
+    lines += ["", f"verify: {d['verify']}", "", "verification template (curl):", tpl["curl"], "",
+              tpl["note"], d["limitations"], d["note"]]
+    return guard("\n".join(lines) + "\n")
+
+
 def show_data(ctx: Context, f: Finding) -> dict[str, Any]:
+    if f.kind == "passive":
+        return show_passive_data(ctx, f)
     captures = ctx.endpoint_captures(f)
     if f.kind == "diff":
         try:
@@ -462,6 +617,8 @@ def _json_compact(v: Any) -> str:
 
 
 def render_show_text(d: Mapping[str, Any]) -> str:
+    if d["kind"] == "passive":
+        return render_show_passive_text(d)
     s, r = d["status"], d["roles"]
     rev = d["review"]
     lines = [

@@ -31,7 +31,7 @@ from v1_scenario import (
 )
 
 runner = CliRunner()
-FID = re.compile(r"\b(?:df|rp)_[0-9a-f]{16}\b")
+FID = re.compile(r"\b(?:df|rp|ps)_[0-9a-f]{16}\b")
 REPLAY = ("replay", "a.har", "-p", "demo", "--source-role", "A", "--as-role", "B", "--allow-active")
 
 
@@ -123,7 +123,7 @@ def test_status_is_compact_and_gates_replay(ws: Path, replayed: FakeTransport) -
     assert "rp_" not in plain.stdout and len(plain.stdout) < 1500
     st = _status()
     assert st["replay"] == {"hidden": True, "runs": 1}
-    assert all(i.startswith("df_") for i in FID.findall(json.dumps(st)))
+    assert not any(i.startswith("rp_") for i in FID.findall(json.dumps(st)))
     with_replay = run("status", "-p", "demo", "--include-replay").stdout
     assert "replay: 1 runs" in with_replay and len(with_replay) < 1500
     for text in (plain.stdout, with_replay, json.dumps(st)):
