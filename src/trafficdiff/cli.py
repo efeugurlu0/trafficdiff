@@ -393,7 +393,7 @@ def _first_by_key(items: tuple[CapturedExchange, ...]) -> dict[EndpointKey, Capt
 IncludeReplayOpt = Annotated[bool, typer.Option(
     "--include-replay", help="Also read stored replay responses (v0.4); they come first for their role.")]
 CategoryOpt = Annotated[str | None, typer.Option(
-    "--category", help="v1.2: authz|ssrf|xss|cors|exposure|all (comma list allowed; default all).")]
+    "--category", help="authz|ssrf|xss|cors|exposure|surface|js|all (comma list allowed; default all).")]
 MinConfidenceOpt = Annotated[str | None, typer.Option(
     "--min-confidence", help="v1.2: hide passive findings below low|medium|high (default medium).")]
 RolesOpt = Annotated[str | None, typer.Option(
@@ -769,6 +769,7 @@ def _passive_settings(cfg: AppConfig) -> PassiveSettings | None:
         trusted_origins=frozenset(p.trusted_origins),
         ignore_params=frozenset(passive_rules.norm_name(x) for x in p.ignore_params),
         jwt_max_lifetime=p.jwt_max_lifetime, privilege_fields=fields, max_per_type=p.max_per_type,
+        unauth_roles=frozenset(passive_rules.norm_name(r) for r in cfg.review.unauthenticated_roles),
     )
 
 

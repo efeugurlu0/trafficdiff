@@ -33,6 +33,7 @@ from trafficdiff.importer import CapturedExchange
 from trafficdiff.inventory import endpoint_key
 from trafficdiff.observations import _cors_check, _header
 from trafficdiff.passive import rules as R
+from trafficdiff.passive import surface
 from trafficdiff.passive.facts import csp_fact
 from trafficdiff.priority import R2, R3
 from trafficdiff.signals import WRITE_METHODS, leaf_name, mass_assignment_candidates, resource_family
@@ -55,6 +56,11 @@ VERIFY_HINTS: dict[str, str] = {
     R.JWT_WEAKNESS: "Review how the server validates this token (algorithm, key source, expiry).",
     R.DATA_EXPOSURE: "Open the stored response and judge whether the exposed detail is sensitive.",
     R.MASS_ASSIGNMENT: "Check by hand whether a write accepts this field from this role.",
+    R.UPLOAD_SINK: "Review by hand how the server stores, parses and serves this file / path (authorized only).",
+    R.XXE_SURFACE: "Check by hand whether the XML parser resolves DTDs / external entities (benign, authorized only).",
+    R.OAUTH_SURFACE: "Walk the login flow by hand: state binding, redirect_uri matching, PKCE and token delivery.",
+    R.GRAPHQL_SURFACE: "Review the schema and resolver authorization by hand with each captured role.",
+    R.RENDERER_SINK: "Check by hand (out-of-band, authorized only) what the renderer fetches or evaluates.",
 }
 
 
@@ -65,6 +71,7 @@ class PassiveSettings:
     jwt_max_lifetime: int = R.DEFAULT_JWT_MAX_LIFETIME
     privilege_fields: tuple[str, ...] = R.PRIVILEGE_FIELDS
     max_per_type: int = DEFAULT_MAX_PER_TYPE
+    unauth_roles: frozenset[str] = frozenset()     # normalized role labels meaning "no credentials" (v1.3)
 
 
 @dataclass(frozen=True)
@@ -368,6 +375,7 @@ def hits(rows: Sequence[Any], s: PassiveSettings) -> list[Hit]:
             out += _reflections(row, s)
             out += _cookies(row)
             out += _exposure(row)
+        out += surface.detect(row, s, _endpoint, Hit)  # v1.3 (fact-based parts need facts_version >= 2)
     out += _mass_assignment([r for r in rows if getattr(r, "origin", "capture") == "capture"], s)
     return out
 

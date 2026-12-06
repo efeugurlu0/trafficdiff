@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-FACTS_VERSION = 1
+FACTS_VERSION = 2  # v1.2: 1; v1.3: + surface facts (uploads, xml, oauth, graphql, url/html params)
 
 # --- finding types and categories -----------------------------------------------------------
 
@@ -21,18 +21,26 @@ SESSION_COOKIE = "session_cookie_weak"
 JWT_WEAKNESS = "jwt_weakness"
 DATA_EXPOSURE = "data_exposure"
 MASS_ASSIGNMENT = "mass_assignment_hint"
+# v1.3 attack-surface radar
+UPLOAD_SINK = "upload_or_import_sink"
+XXE_SURFACE = "xml_xxe_surface"
+OAUTH_SURFACE = "oauth_sso_surface"
+GRAPHQL_SURFACE = "graphql_surface"
+RENDERER_SINK = "ssrf_renderer_sink"
+SURFACE_TYPES: tuple[str, ...] = (UPLOAD_SINK, XXE_SURFACE, OAUTH_SURFACE, GRAPHQL_SURFACE, RENDERER_SINK)
 
 PASSIVE_TYPES: tuple[str, ...] = (
     OPEN_REDIRECT, SSRF, XSS_REFLECTION, WEAK_CSP, CORS_MISCONFIG, SESSION_COOKIE, JWT_WEAKNESS,
-    DATA_EXPOSURE, MASS_ASSIGNMENT,
+    DATA_EXPOSURE, MASS_ASSIGNMENT, *SURFACE_TYPES,
 )
 CATEGORY_OF: dict[str, str] = {
     OPEN_REDIRECT: "ssrf", SSRF: "ssrf",
     XSS_REFLECTION: "xss", WEAK_CSP: "xss",
     CORS_MISCONFIG: "cors", SESSION_COOKIE: "cors", JWT_WEAKNESS: "cors",
     DATA_EXPOSURE: "exposure", MASS_ASSIGNMENT: "exposure",
+    **{t: "surface" for t in SURFACE_TYPES},
 }
-CATEGORIES: tuple[str, ...] = ("authz", "ssrf", "xss", "cors", "exposure")
+CATEGORIES: tuple[str, ...] = ("authz", "ssrf", "xss", "cors", "exposure", "surface")
 CONFIDENCES: tuple[str, ...] = ("high", "medium", "low")
 CONFIDENCE_RANK = {c: i for i, c in enumerate(CONFIDENCES)}
 

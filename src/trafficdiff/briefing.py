@@ -181,6 +181,9 @@ class Context:
 
 # --- Layer 1: status -------------------------------------------------------------------------
 
+V13_CATEGORIES = ("surface", "js")
+
+
 def status_data(ctx: Context, findings: Sequence[Finding], passive: PassiveView | None = None) -> dict[str, Any]:
     """`passive` adds the v1.2 `by_category` / `passive` keys (only when there is something to say,
     so v1.1 outputs stay byte-identical for projects without passive findings)."""
@@ -216,7 +219,11 @@ def status_data(ctx: Context, findings: Sequence[Finding], passive: PassiveView 
         "top_unreviewed": top, "replay": replay, "note": PRIORITY_NOTE,
     }
     if passive is not None and passive.visible(findings):
-        by_cat: dict[str, dict[str, int]] = {c: {"total": 0, "unreviewed": 0} for c in CATEGORIES}
+        # v1.3 categories (surface, js) are listed only when they have findings or were asked for, so
+        # v1.2 outputs stay byte-identical for projects without them
+        asked = set(passive.categories or ())
+        by_cat: dict[str, dict[str, int]] = {c: {"total": 0, "unreviewed": 0} for c in CATEGORIES
+                                             if c not in V13_CATEGORIES or c in asked}
         for f in findings:
             b = by_cat.setdefault(f.category, {"total": 0, "unreviewed": 0})
             b["total"] += 1

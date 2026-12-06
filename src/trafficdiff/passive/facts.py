@@ -471,6 +471,8 @@ def csp_fact(ex: CapturedExchange) -> dict[str, Any] | None:
 
 def extract_facts(ex: CapturedExchange, sensitive: SensitiveKey) -> dict[str, Any]:
     """All value-free facts of one raw exchange; empty sections are left out."""
+    from trafficdiff.passive.surface import surface_facts
+
     values = request_values(ex)
     facts: dict[str, Any] = {
         "params": _param_facts(ex, values, sensitive),
@@ -479,4 +481,5 @@ def extract_facts(ex: CapturedExchange, sensitive: SensitiveKey) -> dict[str, An
         "jwt": _jwt_facts(ex),
         "exposure": _exposure_facts(ex),
     }
+    facts.update(surface_facts(ex, values, sensitive))  # v1.3 (FACTS_VERSION 2)
     return {k: v for k, v in facts.items() if v}
