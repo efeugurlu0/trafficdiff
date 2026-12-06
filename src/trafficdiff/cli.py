@@ -74,6 +74,8 @@ from trafficdiff.matrix import (
     summarize_role_matrix,
 )
 from trafficdiff.jwtmeta import extract_jwt_metadata
+from trafficdiff.passive.facts import extract_facts
+from trafficdiff.passive.rules import FACTS_VERSION
 from trafficdiff.noise import NoiseFilter
 from trafficdiff.observations import CREDENTIAL_HEADERS, passive_observations
 from trafficdiff.normalizer import Normalizer
@@ -251,8 +253,10 @@ def _prepare_file(
             # identifier values are hashed in memory before redaction; raw values never persist
             ids = hashed_sightings(id_key, extract_identifiers(raw.response_body, markers, redactor.is_sensitive_key))
             jwt_meta = extract_jwt_metadata(raw)  # structure only (alg, kid presence, claim key names)
+            facts = extract_facts(raw, redactor.is_sensitive_key)  # names, kinds, pattern IDs; never values
             ex = _annotate(redactor.redact_exchange(raw), id_key)  # Phase A before persistence
-            out.append((ex.model_copy(update={"jwt_metadata": jwt_meta}), ids))
+            out.append((ex.model_copy(update={"jwt_metadata": jwt_meta, "passive_facts": facts,
+                                              "facts_version": FACTS_VERSION}), ids))
     except RedactionError:
         failed = True
     except Exception:  # noqa: BLE001 - fail closed on anything unexpected
@@ -275,6 +279,7 @@ def _capture_in(ex: CapturedExchange, label: str, source: str) -> CaptureIn:
         response_mime=ex.response_mime, response_body=ex.response_body,
         graphql_operation=ex.graphql_operation, request_key_paths=ex.request_key_paths,
         concrete_resource_hash=ex.concrete_resource_hash, jwt_metadata=ex.jwt_metadata,
+        passive_facts=ex.passive_facts, facts_version=ex.facts_version,
     )
 
 

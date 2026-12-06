@@ -407,6 +407,28 @@ class CaptureConfig(_Strict):
         return ScopeConfig(allowed_hosts=value).allowed_hosts
 
 
+class PassiveConfig(_Strict):
+    """v1.2 passive signal engine (read time over captured traffic; zero requests sent)."""
+
+    enabled: bool = True
+    trusted_origins: list[str] = []      # CORS: Origins whose reflection is expected, e.g. https://app.example
+    ignore_params: list[str] = []        # parameter names never reported (case / separators ignored)
+    jwt_max_lifetime: int = Field(default=86400, ge=60, le=10 * 365 * 86400)  # seconds (exp - iat)
+    privilege_fields: list[str] = []     # added to the built-in privilege / ownership field list
+    max_per_type: int = Field(default=50, ge=1, le=1000)
+
+    @field_validator("trusted_origins")
+    @classmethod
+    def _origins(cls, value: list[str]) -> list[str]:
+        out = []
+        for raw in value:
+            o = raw.strip().lower().rstrip("/")
+            if not re.match(r"^https?://[a-z0-9.-]+(?::\d{1,5})?$", o):
+                raise ValueError(f"trusted_origins entry {raw!r} must be an origin such as https://app.example")
+            out.append(o)
+        return out
+
+
 class StorageConfig(_Strict):
     db_path: str = ".trafficdiff/trafficdiff.db"
 
@@ -422,6 +444,7 @@ class AppConfig(_Strict):
     review: ReviewConfig = ReviewConfig()
     replay: ReplayConfig = ReplayConfig()
     capture: CaptureConfig = CaptureConfig()
+    passive: PassiveConfig = PassiveConfig()
 
 
 def load_config(path: str | Path) -> AppConfig:

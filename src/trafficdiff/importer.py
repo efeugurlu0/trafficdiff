@@ -63,6 +63,9 @@ class CapturedExchange(BaseModel):
     # v2 identity model (cli / storage): keyed resource hash and value-free JWT structure
     concrete_resource_hash: str | None = None
     jwt_metadata: tuple[dict[str, Any], ...] = ()
+    # v1.2 value-free passive facts (extracted pre-redaction; see passive/facts.py); 0 = none extracted
+    passive_facts: dict[str, Any] = Field(default_factory=dict)
+    facts_version: int = 0
 
 
 class ImportResult(BaseModel):

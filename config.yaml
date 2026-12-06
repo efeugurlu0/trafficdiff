@@ -87,3 +87,14 @@ capture:
   allow_paths: []           # navigation path prefixes, e.g. ["/app"]; empty = whole start origin
   deny_paths: []            # never navigated, e.g. ["/admin/danger"]
   login_hosts: []           # extra hosts during manual login only, e.g. ["login.idp.example"]
+
+passive:
+  # v1.2 passive signal engine: SSRF / open redirect, reflection + CSP, CORS / cookies / JWT,
+  # data exposure, mass assignment hints. Computed from captured traffic; zero requests sent.
+  # Candidates for manual review only, never vulnerability verdicts.
+  enabled: true
+  trusted_origins: []       # CORS Origins whose reflection is expected, e.g. ["https://app.example.com"]
+  ignore_params: []         # parameter names never reported, e.g. ["utm_source"]
+  jwt_max_lifetime: 86400   # seconds (exp - iat) before `long_lifetime` is noted
+  privilege_fields: []      # added to the built-in list (is_admin, role, permissions, owner_id, ...)
+  max_per_type: 50          # findings kept per type (lowest confidence dropped first)
