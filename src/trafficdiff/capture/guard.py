@@ -139,6 +139,8 @@ class NetworkGuard:
         # which API calls it caused, and a click window in which mutations are always blocked
         self.recorded_log: list[str] = []
         self.clicking = False
+        # v1.3: in-memory JS miner hook for in-scope scripts the guard fetched (bytes never kept)
+        self.on_script: Callable[[str, int, str, bytes], None] | None = None
         self._hops: dict[str, int] = {}
         self._nav_redirects: dict[str, str] = {}
 
@@ -269,6 +271,12 @@ class NetworkGuard:
             next_body = cur_body if next_method == cur_method else None
             got = self._fetch(route, target, next_method, next_body)
             cur_url, cur_method, cur_body, record = target, next_method, next_body, r.record
+        if self.on_script is not None and rtype == "script" and self.phase is Phase.EXPLORE:
+            try:
+                ctype = next((v for n, v in headers if n.lower() == "content-type"), "")
+                self.on_script(cur_url, status, ctype, payload)
+            except Exception:  # noqa: BLE001 - mining never affects the page or leaks a value
+                pass
         route.fulfill(status=status, headers=fulfill_headers(headers), body=payload)
 
     def _record(self, req: Any, method: str, url: str, body: str | None, status: int, resp: Any,

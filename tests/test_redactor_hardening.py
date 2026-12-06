@@ -303,3 +303,28 @@ def test_no_raw_secret_in_sqlite_reports_or_matrix(tmp_path: Path, monkeypatch: 
         assert "eyJ" not in blob
     assert "[REDACTED]" in dump
     assert json.loads(report_json)["count"] >= 1  # findings were produced from the redacted data
+
+
+# --- v1.3: provider secrets by shape -----------------------------------------------------------
+
+def test_v13_provider_secrets_are_masked_everywhere_and_post_check_fails_closed(r: Redactor) -> None:
+    from trafficdiff.importer import CapturedExchange
+    from trafficdiff.redactor import KNOWN_SECRET_RE, SECRET
+
+    secrets = ["AKIAZ7Q2XKPL4MNB8RTY", "sk_live_4eC39HqLyjWDarjtT1zdp7dcQ9",
+               "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5", "xoxb-2048-4096-Zq8Lm3Np5Rt7Vx9Bc1De",
+               "SG.aB3dE5fG7hJ9kL1mN3pQ5r.Zq8Lm3Np5Rt7Vx9Bc1De3Fg5Hj7Kl9Mn1Pq3Rs5Tu",
+               "AIzaSyZq8Lm3Np5Rt7Vx9Bc1De3Fg5Hj7Kl9Mn1",
+               "-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEAq7BFUpkGp3\\n-----END RSA PRIVATE KEY-----"]
+    js = ";".join(f'k{i}="{s}"' for i, s in enumerate(secrets))
+    red = r
+    ex = CapturedExchange(method="GET", url="https://h.example/app.js", host="h.example", path="/app.js",
+                          query_keys=(), status_code=200, request_headers=(),
+                          response_headers=(("X-Debug", secrets[0]),), response_mime="application/javascript",
+                          response_body=js)
+    out = red.redact_exchange(ex)
+    for s in secrets:
+        assert s not in (out.response_body or "") and s not in str(out.response_headers)
+    assert out.response_body.count(SECRET) == len(secrets)
+    assert not red.is_safely_redacted(ex) and red.is_safely_redacted(out)
+    assert not KNOWN_SECRET_RE.search("api.target.com /api/v1/users AKIA sk_live_ short")

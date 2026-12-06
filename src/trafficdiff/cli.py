@@ -58,7 +58,8 @@ from trafficdiff.exporter import ExportError, export_report, write_report
 from trafficdiff.graphql import decompose_all
 from trafficdiff.capture.guard import NetworkGuard
 from trafficdiff.capture.session import CaptureOutcome, ImportOutcome
-from trafficdiff.ingest import IngestProgress, Ingestor
+from trafficdiff.ingest import IngestProgress, Ingestor, miner_settings
+from trafficdiff.passive.js_miner import JS_FACTS_VERSION, ScriptCollector, merge_facts
 from trafficdiff.importer import FORMATS, CapturedExchange, CaptureImportError
 from trafficdiff.inventory import EndpointKey, endpoint_key
 from trafficdiff.matrix import (
@@ -1147,6 +1148,26 @@ def _capture_importer(cfg: AppConfig, project: str, role: str):
     return run
 
 
+def _script_collector(cfg: AppConfig) -> ScriptCollector | None:
+    """v1.3: in-memory miner for in-scope scripts the capture guard fetches (None when disabled)."""
+    settings = miner_settings(cfg, HostMatcher(cfg.scope))
+    return ScriptCollector(settings) if settings.enabled else None
+
+
+def _capture_script_saver(cfg: AppConfig, project: str, role: str):
+    def save(collector: ScriptCollector) -> None:
+        conn = connect(cfg.storage.db_path)
+        try:
+            repo = Repository(conn)
+            pid = repo.require_project(project)
+            for rec in collector.items():
+                repo.upsert_script_facts(pid, role, rec.host, rec.route, "capture", rec.facts, JS_FACTS_VERSION,
+                                         merge=merge_facts)
+        finally:
+            conn.close()
+    return save
+
+
 def _limit(name: str, value: int | None, default: int, lo: int, hi: int) -> int:
     v = default if value is None else value
     if not lo <= v <= hi:
@@ -1188,6 +1209,11 @@ def _capture_text(out: CaptureOutcome) -> list[str]:
     else:
         lines.append(f"import {imp['state'].upper()}: {imp['records_written']} of {imp['records_total']} records "
                      f"written. {imp['message']}")
+    js = r.get("js")
+    if js and (js["scripts_mined"] or js["skipped_oversize"]):
+        lines.append(f"js: {js['scripts_mined']} scripts mined in memory ({js['skipped_oversize']} over the size cap), "
+                     f"{js['endpoint_refs']} API path references, {js['graphql_operations']} GraphQL operations; "
+                     f"facts {js['saved']}")
     if out.plan_path:
         lines.append(f"plan: {out.plan_path}")
     lines.append(f"coverage: {out.coverage_path}")
@@ -1335,11 +1361,13 @@ def capture(
         plan=plan, clicks=clicks,
     )
     workspace = TempWorkspace(root)
+    scripts = _script_collector(cfg)
     try:
         out = run_capture(
             req, open_browser=lambda guard: _capture_browser(guard, browser, headless, cc.navigation_timeout),
             wait_for_login=_capture_wait, importer=_capture_importer(cfg, project, role),
             workspace=workspace, clock=time.monotonic,
+            scripts=scripts, save_scripts=_capture_script_saver(cfg, project, role),
         )
     except KeyboardInterrupt:
         typer.echo("interrupted: nothing imported", err=True)

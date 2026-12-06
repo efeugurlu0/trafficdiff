@@ -125,9 +125,11 @@ class ClickEffect:
 class FakeSite:
     """URL path (+query) -> Page. Serves documents, JSON API calls and redirects."""
 
-    def __init__(self, pages: dict[str, Page], api: dict[str, dict] | None = None, origin: str = ORIGIN) -> None:
+    def __init__(self, pages: dict[str, Page], api: dict[str, dict] | None = None, origin: str = ORIGIN,
+                 scripts: dict[str, str] | None = None) -> None:
         self.pages = pages
         self.api = api or {}
+        self.scripts = scripts or {}  # v1.3: path -> JavaScript source
         self.origin = origin
         self.served: list[str] = []
 
@@ -138,6 +140,9 @@ class FakeSite:
     def server(self, request: FakeRequest) -> FakeResponse:
         self.served.append(f"{request.method} {request.url}")
         k = self.key(request.url)
+        if k in self.scripts:
+            return FakeResponse(200, [("content-type", "application/javascript; charset=utf-8")],
+                                self.scripts[k].encode())
         if k in self.api:
             return FakeResponse(200, [("content-type", "application/json"),
                                       ("set-cookie", "a=1"), ("set-cookie", "b=2"),

@@ -25,6 +25,9 @@ Hardened coverage (all inside the fixed four steps):
   decoded text is a `user:pass` pair, holds a JWT, or holds JSON/text with
   secrets or PII.
 - URL path segments get the same text redaction; `path` is kept in sync.
+- v1.3: well-known provider secrets anywhere in text (AWS access key IDs, Stripe live
+  keys, GitHub / Slack / SendGrid / Google API tokens, Slack webhook paths, PEM
+  private-key bodies) become `[SECRET]`, and the post-check fails closed if one is left.
 Request bodies (in memory only) get the same body redaction; only their key
 paths and a GraphQL operation name, derived after redaction, are stored.
 """
@@ -47,6 +50,7 @@ COOKIE = "[COOKIE]"
 JWT = "[JWT]"
 EMAIL = "[EMAIL]"
 PHONE = "[PHONE]"
+SECRET = "[SECRET]"
 
 # Spec 3.4 step 4 is the 3-part base64url shape. To stay collision-safe (hosts
 # like api.target.com, file names, emails are also dot-separated words) the
@@ -65,6 +69,22 @@ PHONE_RE = re.compile(
     r"(?:\+\d{1,3}[ .-]?)?(?:\(\d{2,4}\)[ .-]?|\d{2,4}[ .-])\d{3,4}[ .-]\d{3,4}"
     r"|\+\d{8,15}"
     r")(?![\w.-])"
+)
+
+# v1.3: provider secrets by shape (prefix + length + charset), wherever they appear in text
+KNOWN_SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])(?:sk|rk)_live_[A-Za-z0-9]{20,99}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{36,255}(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{60,255}"
+    r"|(?<![A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10,200}"
+    r"|hooks\.slack\.com/services/T[A-Z0-9]{6,12}/B[A-Z0-9]{6,12}/[A-Za-z0-9]{20,40}"
+    r"|(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,32}\.[A-Za-z0-9_-]{30,64}"
+    r"|(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"
+    r"|-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"
+    r"(?:\\[nr]|[\sA-Za-z0-9+/=:,-]){1,8192}?-----END [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----"
+    r"|-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----(?:\\[nr]|\s){1,4}"
+    r"[A-Za-z0-9+/=]{16,}"
 )
 
 # Built-in sensitive keys, always active on top of `sensitive_json_keys`.
@@ -196,7 +216,7 @@ class Redactor:
                         return False
                 elif self.is_sensitive_header(n) and v != REDACTED and not _boolean_flag_header(n, v):
                     return False
-        return not any(JWT_RE.search(t) for t in texts)
+        return not any(JWT_RE.search(t) or KNOWN_SECRET_RE.search(t) for t in texts)
 
     def redact_all(self, exchanges: Iterable[CapturedExchange]) -> tuple[CapturedExchange, ...]:
         return tuple(self.redact_exchange(ex) for ex in exchanges)
@@ -243,6 +263,7 @@ class Redactor:
     # -- step 3: sensitive keys (JSON body + query) and email/phone PII ------
 
     def redact_pii_text(self, text: str) -> str:
+        text = KNOWN_SECRET_RE.sub(SECRET, text)  # always on: provider secrets are never PII-optional
         if self.cfg.redact_email:
             text = EMAIL_RE.sub(EMAIL, text)
         if self.cfg.redact_phone:

@@ -22,6 +22,7 @@ from trafficdiff.capture.plan import DiscoveryPlan, build_plan, plan_json, write
 from trafficdiff.capture.policy import ScopeRules
 from trafficdiff.capture.routes import normalize_route
 from trafficdiff.capture.workspace import TempWorkspace, ensure_gitignored
+from trafficdiff.passive.js_miner import ScriptCollector
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
 
@@ -97,7 +98,10 @@ def limits_dict(limits: Limits, clicks: ClickSettings | None = None) -> dict[str
 def run_capture(
     req: CaptureRequest, *, open_browser: BrowserFactory, wait_for_login: Callable[[], None],
     importer: Importer, workspace: TempWorkspace, clock: Callable[[], float],
+    scripts: ScriptCollector | None = None, save_scripts: Callable[[ScriptCollector], None] | None = None,
 ) -> CaptureOutcome:
+    """One capture run. With `scripts`, in-scope scripts the guard fetched are mined in memory (v1.3)
+    and `save_scripts` stores their value-free facts after the import; the HAR never holds them."""
     login_route = normalize_route(req.login_url) if req.login_url else (req.plan.login_route if req.plan else None)
     mode = "plan_replay" if req.plan is not None else "discovery"
     limits = limits_dict(req.limits, req.clicks)
@@ -109,6 +113,8 @@ def run_capture(
     try:
         writer = HarWriter(tmp / f"capture-{safe_name(req.role)}.har")
         guard = NetworkGuard(req.rules, writer, max_requests=req.limits.max_requests)
+        if scripts is not None:
+            guard.on_script = scripts.add
         with open_browser(guard) as browser:
             if req.manual_login:
                 browser.login(req.login_url or req.start_url, wait_for_login)
@@ -133,6 +139,15 @@ def run_capture(
                 outcome = importer(writer.path)
             except Exception as exc:  # noqa: BLE001 - reported, never raised past cleanup
                 outcome = ImportOutcome("failed", message=f"import error ({type(exc).__name__})")
+        if scripts is not None:
+            js: dict[str, object] = {**scripts.stats(), "saved": "none"}
+            if scripts.records and save_scripts is not None and outcome.state in ("imported", "skipped_empty"):
+                try:
+                    save_scripts(scripts)
+                    js["saved"] = "saved"
+                except Exception as exc:  # noqa: BLE001 - reported, never raised past cleanup
+                    js["saved"] = f"failed ({type(exc).__name__})"
+            report["js"] = js
     finally:
         if writer is not None:
             writer.close()

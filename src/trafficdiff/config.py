@@ -419,6 +419,33 @@ class PassiveConfig(_Strict):
     jwt_max_lifetime: int = Field(default=86400, ge=60, le=10 * 365 * 86400)  # seconds (exp - iat)
     privilege_fields: list[str] = []     # added to the built-in privilege / ownership field list
     max_per_type: int = Field(default=50, ge=1, le=1000)
+    # v1.3 JS bundle miner (same-origin scripts, in memory, before redaction)
+    js_mining: bool = True
+    js_max_bytes: int = Field(default=2 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
+    js_api_prefixes: list[str] = []      # added to the built-in API prefixes, e.g. ["/svc/"]
+    js_ignore_paths: list[str] = []      # hidden-endpoint paths never reported (glob, or "re:" regex)
+
+    @field_validator("js_api_prefixes")
+    @classmethod
+    def _prefixes(cls, value: list[str]) -> list[str]:
+        out = []
+        for raw in value:
+            p = raw.strip()
+            if not re.match(r"^/[A-Za-z0-9_.~-]{1,64}/?$", p):
+                raise ValueError(f"js_api_prefixes entry {raw!r} must look like /segment/")
+            out.append(p.strip("/").lower())
+        return out
+
+    @field_validator("js_ignore_paths")
+    @classmethod
+    def _ignore(cls, value: list[str]) -> list[str]:
+        for raw in value:
+            if raw.startswith("re:"):
+                try:
+                    re.compile(raw[3:])
+                except re.error as exc:
+                    raise ValueError(f"js_ignore_paths entry {raw!r} is not a valid regex") from exc
+        return value
 
     @field_validator("trusted_origins")
     @classmethod
