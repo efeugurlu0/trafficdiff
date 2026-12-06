@@ -205,3 +205,45 @@ def test_real_chromium_safe_clicks(tmp_path):
     assert {"inside_form", "type_submit", "denylist:delete", "guard_blocked_request"} <= acts
     plan = plan_json(build_plan(res, project="p", role="A", origin=ORIGIN, login_route=None, limits={}))
     assert "ZqSmokeButtonPII" not in plan and "jane.roe" not in plan and "Billing" not in plan
+
+
+def test_real_chromium_scripts_are_mined_in_memory_and_never_recorded(tmp_path):
+    """v1.3: a same-origin <script src> fetched by the guard reaches the JS miner as bytes in memory;
+    the HAR never holds it, and only value-free facts are kept."""
+    pytest.importorskip("playwright.sync_api")
+    from trafficdiff.capture.explorer import Limits, discover
+    from trafficdiff.capture.guard import NetworkGuard
+    from trafficdiff.capture.harwriter import HarWriter
+    from trafficdiff.capture.pw_driver import PlaywrightBrowser
+    from trafficdiff.passive.js_miner import MinerSettings, ScriptCollector
+
+    key = "AKIAQ3V7ZK2M9XL4WPRT"
+    js = (f'const k="{key}";fetch("/api/v1/admin/impersonate").catch(()=>{{}});'
+          'if (window.isFeatureEnabled && isFeatureEnabled("staff_tools")) {}').encode()
+    page = b'<html><body><script src="/static/app.js"></script>hi</body></html>'
+
+    def fetcher(route, timeout_ms, url=None, method=None, post_data=None):
+        path = urlsplit(url or route.request.url).path
+        if path == "/static/app.js":
+            return FakeResponse(200, [("content-type", "application/javascript")], js)
+        if path == "/app":
+            return FakeResponse(200, [("content-type", "text/html")], page)
+        return FakeResponse(404, [("content-type", "text/html")], b"nope")
+
+    r = rules()
+    w = HarWriter(tmp_path / "smoke.har")
+    g = NetworkGuard(r, w, fetcher=fetcher)
+    col = ScriptCollector(MinerSettings(in_scope=lambda n: n.endswith("target.com")))
+    g.on_script = col.add
+    g.start_exploring()
+    with PlaywrightBrowser(g, headless=True, settle_ms=500,
+                           executable_path=os.environ.get("TRAFFICDIFF_BROWSER_EXECUTABLE") or None) as b:
+        discover(b, ORIGIN + "/app", r, Limits(max_pages=2), g, Clock(), None)
+    w.close()
+    har = json.loads((tmp_path / "smoke.har").read_text(encoding="utf-8"))["log"]["entries"]
+    assert not any(e["request"]["url"].endswith(".js") for e in har)
+    (rec,) = col.items()
+    assert rec.route == "/static/app.js"
+    assert rec.facts["endpoints"] == [{"path": "/api/v1/admin/impersonate"}]
+    assert rec.facts["secrets"] == [{"pattern": "aws_access_key_id", "count": 1}]
+    assert key not in json.dumps(rec.facts)
