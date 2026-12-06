@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "trafficdiff"
-version = "1.1.0"
-description = "Local-first HAR / Burp XML analyzer, structural JSON differ, gated controlled replay and guarded browser capture"
+version = "1.2.0"
+description = "Local-first HAR / Burp XML analyzer: structural JSON differ, passive signal engine, gated controlled replay and guarded browser capture"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

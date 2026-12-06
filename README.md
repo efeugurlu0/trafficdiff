@@ -20,6 +20,16 @@ hand, then deterministic Playwright code explores in-scope pages behind a
 network-level scope guard, records a clean HAR per role, imports it and deletes the
 temporary files.
 
+v1.2 adds two tightly scoped capabilities. `capture --click-buttons` (opt-in) clicks
+safe UI controls (non-submit buttons, tabs, menu items, disclosure toggles) so SPAs
+reveal hidden panels and API calls, with the scope guard still blocking every mutation.
+A **passive signal engine** reads already captured traffic (zero extra requests, no
+payloads) and adds `ps_` findings for SSRF / open redirect, reflection / weak CSP,
+CORS / session cookie / JWT and data exposure / mass assignment candidates to the
+same `status` → `export --profile claude` → `show` → `mark-reviewed` workflow, with
+`--category` and `--min-confidence` filters. They are candidates for manual review,
+never verdicts.
+
 **Runbook:** the end-to-end workflow (setup, capture, analysis, controlled replay
 and manual verification, security invariants) is in [docs/WORKFLOW.md](docs/WORKFLOW.md).
 
@@ -274,9 +284,10 @@ trafficdiff matrix -p demo --roles A,B,unauth
 - **Isolation.** Every run launches its own browser with a fresh, non-persistent
   context (no profile, no saved storage state): roles never share cookies, storage
   or cache.
-- **Role A (discovery)** walks breadth-first from `--start-url`: links only, in sorted
-  order, one concrete page per normalized route (`/orders/{id}`), never clicking
-  buttons or submitting forms (both are listed as blocked actions). It writes
+- **Role A (discovery)** walks breadth-first from `--start-url`: links in sorted
+  order, one concrete page per normalized route (`/orders/{id}`), never submitting
+  forms (listed as blocked actions); buttons are only clicked with `--click-buttons`
+  (v1.2, below). It writes
   `.trafficdiff/capture/<project>/A/discovery-plan.json` in the same pass:
   `normalized_routes`, `navigation_actions`, `route_parameters`, `blocked_actions`,
   `coverage`. The plan is value-free: templated routes and query key names only,
@@ -330,6 +341,90 @@ trafficdiff matrix -p demo --roles A,B,unauth
 - **Exit codes.** 0 done (also when a limit cut the walk; see the report), 1 import
   failed or partial, temp cleanup failed, or the browser failed, 2 usage error or
   missing `browser` extra, 130 interrupted (temp files are still deleted).
+
+### Safe button clicking (v1.2)
+
+```bash
+trafficdiff capture -p demo --role A --start-url https://app.target.com/home --click-buttons
+trafficdiff capture -p demo --role B --plan .trafficdiff/capture/demo/A/discovery-plan.json \
+                    --click-buttons --max-clicks-per-page 10
+```
+
+- **Off by default** (`capture.click_buttons: false`); `--max-clicks-per-page`
+  defaults to 10, hard cap 25 (`capture.max_clicks_per_page`).
+- **Allowed targets:** visible, enabled `button` / `role=button` controls outside any
+  form, `role=tab`, `role=menuitem` and `aria-expanded="false"` toggles. Links
+  (`a[href]`) stay navigation and are never clicked.
+- **Never clicked:** `type=submit` / `reset` / `image`, anything inside a `<form>`,
+  editable elements, other roles, and any control whose text, `aria-label` /
+  `aria-labelledby`, or `title` matches the denylist plus click-only words
+  (`submit`, `confirm`, `save`, `send`, `pay`, `purchase`, `buy`, `checkout`,
+  `order`, `approve`, `accept`, `publish`, `transfer`, `invite`, `archive`,
+  `upload`, `import`). Forms are never filled or submitted. The element is
+  re-checked in the page right before the click.
+- **Guard stays on:** a `POST` / `PUT` / `PATCH` / `DELETE` or out-of-scope call a
+  click triggers is blocked at the network layer and counted as a
+  `guard_blocked_request` click action. `--allow-mutations` never extends to clicks
+  (only GraphQL queries with `--allow-graphql-reads`).
+- **Deterministic:** controls are sorted and deduplicated by a structural
+  signature (tag + `nth-of-type` path, no ids, classes or text), clicked only on
+  the first visit of a route; after each click the page settles (XHR / fetch /
+  DOM), revealed links are followed like page links, and a click that moves the
+  page (navigation or `pushState`) is recorded and the page reopened.
+- **A/B plans:** the plan becomes `plan_version: 2` with `click_actions`
+  (route, signature, structural selector, kind). Role B clicks only the signatures
+  A recorded for that route; missing ones are reported. v1 plans still load.
+- **Coverage:** `coverage.json` → `summary.clicks`: `clicked`, `blocked`,
+  `skipped_cap`, `failed`, `routes_from_clicks`, `api_calls_from_clicks`
+  (`METHOD /route` only). Button texts are used in memory and never written.
+
+### Passive signal engine (v1.2)
+
+```bash
+trafficdiff status -p demo                                   # adds categories + top high-confidence ps_ IDs
+trafficdiff export -p demo --profile claude --unreviewed-only --category ssrf,xss
+trafficdiff export -p demo --profile claude --min-confidence low   # include low-confidence candidates
+trafficdiff show ps_4768026747e3a65f -p demo
+trafficdiff mark-reviewed -p demo --category exposure --note "debug endpoint, reported"
+```
+
+| Type | Category | Signal (all from captured traffic) |
+|---|---|---|
+| `open_redirect_candidate` | ssrf | redirect-ish parameter (`next`, `redirect_uri`, `return_to`, `continue`, ...) carrying a URL / path; high when a 3xx `Location` echoes it to another site |
+| `ssrf_candidate` | ssrf | fetch-ish parameter (`url`, `webhook_url`, `callback_url`, `image_url`, `endpoint`, `host`, ...) carrying a URL / host / IP; high in write bodies or for private / metadata IPs |
+| `xss_reflection` | xss | a request value reflected unescaped in an HTML / JS response, with context (text, attribute, script) and CSP state |
+| `weak_csp` | xss | a CSP that is present but permissive (`unsafe-inline` without nonce / hash, `unsafe-eval`, `*`, `data:`) |
+| `cors_misconfig` | cors | cross-site Origin reflected, `null` or `*` with credentials (`passive.trusted_origins` suppresses) |
+| `session_cookie_weak` | cors | session-like `Set-Cookie` without `HttpOnly` / `Secure` / `SameSite` |
+| `jwt_weakness` | cors | `alg: none`, HMAC with `jku` / `x5u` / `jwk` / `x5c`, path / URL `kid`, missing `exp`, lifetime over `passive.jwt_max_lifetime` |
+| `data_exposure` | exposure | stack traces, framework debug pages, SQL errors, private / metadata IPs, server paths, sensitive response keys with a value |
+| `mass_assignment_hint` | exposure | privilege / ownership field sent in a captured write body, or returned in a family that accepts writes |
+
+- **Value-free facts.** Phase A redaction runs before storage, so the facts these
+  detectors need are taken in memory at import time, before redaction, and only
+  their structure is stored (`captures.passive_facts`, schema v6): parameter /
+  cookie / key names, value kinds, host relations, contexts and pattern IDs.
+  Never a value, host, snippet, cookie or token.
+- **Noise control.** A suspicious name alone never fires (the value or the
+  response must agree); content-type gating; short, numeric, boolean, locale and
+  common values are never treated as reflections; escaped reflections, CSRF
+  cookies, deletion cookies, masked values and expected tokens are skipped;
+  confidence tiers with `low` hidden by default; deduplication on
+  (type, endpoint, parameter / header name), so 50 requests make one finding;
+  at most `passive.max_per_type` findings per type.
+- **Ordering.** Passive findings are at most `R2` (high confidence) or `R3`, so
+  authorization findings (`R0` / `R1`) stay first, and they take at most 40% of
+  the Claude briefing slots while authorization findings are waiting.
+- **IDs.** `ps_` + 16 hex over (type, method, endpoint, name): stable across
+  re-imports and runs; review state and notes work as for `df_` / `rp_`.
+- **Filters.** `--category authz|ssrf|xss|cors|exposure|all` (comma list) on
+  `status`, `export --profile claude` and `mark-reviewed`; `--category authz` is
+  exactly the v1.1 view. `--min-confidence low|medium|high` (default `medium`)
+  applies to passive findings only. `passive.enabled: false` turns the engine off.
+- **Older databases.** Opening a v1.1 database adds the two columns (one
+  transaction, no row rewritten). CORS, CSP, `alg: none` and mass-assignment
+  signals work on old captures; the others need a re-import, and `status` says
+  how many captures that concerns.
 
 ### Noise filtering
 
@@ -537,13 +632,29 @@ A finding for the `json_schema_diff.json` scenario (Role A's users carry
   offline against fakes under the same no-network guard; a real-Chromium smoke
   test (`TRAFFICDIFF_BROWSER_TESTS=1`, in-process fake server, third-party assets
   blocked) is available locally and is not part of CI.
-- **Capture limitations.** Links only: content behind buttons, forms or
-  client-side actions without an `href` is not explored in v1.1. Third-party
+- **Capture limitations.** Without `--click-buttons`, links only: content behind
+  buttons or client-side actions without an `href` is not explored. With it, only
+  the allowed control types are clicked, and only on a route's first visit, so
+  multi-step UI flows (wizards, nested menus) may stay partly unexplored; the
+  click deny words can skip a harmless control (e.g. an "Orders" tab). Forms are
+  never explored. Third-party
   static assets are passed to the browser as-is (they are never recorded, and
   `--strict-assets` blocks them). Requests go out through Playwright's request
   client, not the browser's network stack, so TLS / HTTP-2 fingerprints differ
   from a normal page load. Route templating can still keep a non-ID-looking path
   segment (e.g. a short slug).
+- **v1.2, tested guarantees:** every detector has true-positive and
+  false-positive tests; canary secrets, JWTs, cookies, emails and button texts
+  are searched for in `passive_facts`, the SQLite file, the discovery plan,
+  `coverage.json`, `status`, the Claude briefing, `show` and triage output: zero
+  hits. Clicks run offline against fakes (submit / form / denylist blocking,
+  mutation and out-of-scope blocking during clicks, caps, determinism, A/B
+  signature replay) plus a real-Chromium smoke test.
+- **Passive engine limitations.** Heuristics over one capture: a reflection can be
+  harmless in context, a URL parameter may never be fetched server-side, and a
+  cookie name may not hold the session. Facts are only extracted at import time
+  (re-import older captures). Request values are not stored, so `show` points to
+  the evidence by name and kind; open the original capture locally to see values.
 - **Budget-safe export.** Evidence, then summary, then limitations are truncated
   with `... [truncated N chars]`; `signature_id`, `endpoint`, `classification`,
   `confidence` and `occurrence_count` are never cut, and JSON output always parses.

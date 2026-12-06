@@ -51,7 +51,7 @@ All local state lives in `.trafficdiff/`: the SQLite database, temp captures, pl
 trafficdiff capture -p demo --role A \
   --start-url https://app.target.com/home \
   --login-url https://app.target.com/login \
-  [--login-host login.idp.example] [--allow-graphql-reads] \
+  [--login-host login.idp.example] [--allow-graphql-reads] [--click-buttons [--max-clicks-per-page 10]] \
   [--max-pages 50] [--max-depth 3] [--max-requests 500] [--max-duration 600]
 ```
 
@@ -61,10 +61,11 @@ trafficdiff capture -p demo --role A \
 2. Exploration then runs deterministically:
    - breadth-first, links only, in sorted order;
    - one concrete page per normalized route (`/orders/{id}`);
-   - buttons are never clicked and forms are never submitted. Both are listed as blocked actions.
+   - forms are never filled or submitted (listed as blocked actions);
+   - buttons are only clicked with `--click-buttons` (v1.2, opt-in): non-submit buttons outside forms, tabs, menu items and `aria-expanded="false"` toggles, sorted by a structural signature, at most `--max-clicks-per-page` (default 10, cap 25) on a route's first visit. Submit / reset controls, anything inside a form and denylisted controls (plus `submit`, `confirm`, `save`, `send`, `pay`, `approve`, `publish`, `upload`, `transfer`, ...) are never clicked. A mutation or out-of-scope call caused by a click is blocked by the guard, even with `--allow-mutations`.
 3. Outputs, in `.trafficdiff/capture/demo/A/`:
-   - `discovery-plan.json`: `normalized_routes`, `navigation_actions`, `route_parameters`, `blocked_actions`, `coverage`. It is value-free: route templates and query key names only.
-   - `coverage.json`: visited routes and their outcome, failed navigations, blocked actions and requests, limits that cut the walk, import state, and temp-file cleanup.
+   - `discovery-plan.json`: `normalized_routes`, `navigation_actions`, `route_parameters`, `blocked_actions`, `coverage`, and with clicks `click_actions` (`plan_version: 2`: route, structural signature and selector, kind). It is value-free: route templates, query key names and structural selectors only, never button or link texts.
+   - `coverage.json`: visited routes and their outcome, failed navigations, blocked actions and requests, limits that cut the walk, import state, temp-file cleanup, and with clicks `summary.clicks` (clicked, blocked, over the cap, routes and API calls revealed by clicks).
 4. The recorded HAR is imported as role `A` through the normal import pipeline and then deleted.
 
 ### Role B: plan replay (A/B isolation)
@@ -82,6 +83,7 @@ trafficdiff capture -p demo --role unauth \
 - **Isolation.** Every run uses its own browser process with a fresh, non-persistent context, so roles share no cookies, storage or cache.
 - **How Role B moves.** Role B opens only its start URL; by default that is the plan's start route. After that it follows links on its own pages whose normalized route is in the plan, so it reaches `/orders/{id}` with its own IDs and never Role A's.
 - **Unreachable routes.** A plan route that Role B cannot reach is reported, never substituted. The reasons are `no_link_found`, `inaccessible:http_403`, `inaccessible:redirected_to_login` and `truncated:<limit>`.
+- **Clicks.** With `--click-buttons`, Role B clicks only the control signatures Role A recorded for each route; signatures it cannot find are listed under `summary.clicks.missing_from_plan`.
 - **A/B comparison.** `coverage.json` has a `comparison` section with `shared`, `a_only` (with reasons) and `b_only`.
 
 ### Guard options and limits
@@ -93,6 +95,7 @@ trafficdiff capture -p demo --role unauth \
 | `--max-requests` | 500 (cap 10000) | requests let through while exploring |
 | `--max-duration` | 600 s (cap 3600) | exploration time, login excluded |
 | `--allow-path` / `--deny-path` | none | navigation path prefixes |
+| `--click-buttons` | off | click safe UI controls (v1.2); `--max-clicks-per-page` 10 (cap 25) |
 | `--allow-graphql-reads` | off | allow a POST only if every GraphQL operation in it is a `query` |
 | `--allow-mutations` | off | allow POST / PUT / PATCH / DELETE. Needs explicit approval for the target. |
 | `--allow-websockets` | off | allow in-scope WebSocket / EventSource |
@@ -114,9 +117,12 @@ Run Phase 2 after at least two roles are imported. Every command in this phase i
 ```bash
 trafficdiff matrix -p demo --roles A,B,unauth            # Authorization Boundary Matrix (optional overview)
 trafficdiff status -p demo                               # Layer 1: counts and finding IDs only
-trafficdiff export -p demo --profile claude --unreviewed-only [--priority R0,R1] [--limit 20] [-o brief.md]
+trafficdiff export -p demo --profile claude --unreviewed-only [--priority R0,R1] [--limit 20] [-o brief.md] \
+  [--category authz|ssrf|xss|cors|exposure|all] [--min-confidence low|medium|high]
 trafficdiff show df_<id> -p demo                         # Layer 3: one finding, structure and templates
+trafficdiff show ps_<id> -p demo                         # v1.2 passive candidate: type, name, value-free evidence
 trafficdiff mark-reviewed df_<id> -p demo --note "checked: same tenant" [--dry-run]
+trafficdiff mark-reviewed -p demo --category exposure --note "debug page, reported" [--dry-run]
 ```
 
 Work the loop until `status` shows no unreviewed R0 or R1 findings:
@@ -130,6 +136,24 @@ Work the loop until `status` shows no unreviewed R0 or R1 findings:
    - `--dry-run` shows the matches without writing.
 
 Review Priority (R0–R3) orders attention. It is not a severity rating.
+
+### Passive signals (v1.2)
+
+Alongside the authorization findings (`df_`, `rp_`, category `authz`), the passive engine adds `ps_` candidates computed from the traffic you already captured. It sends no request and no payload.
+
+| Category | Types |
+|---|---|
+| `ssrf` | `open_redirect_candidate`, `ssrf_candidate` |
+| `xss` | `xss_reflection` (with context and CSP state), `weak_csp` |
+| `cors` | `cors_misconfig`, `session_cookie_weak`, `jwt_weakness` |
+| `exposure` | `data_exposure`, `mass_assignment_hint` |
+
+- Each candidate has a confidence (`high`, `medium`, `low`). `low` is hidden unless `--min-confidence low`.
+- Passive candidates are at most R2 and take at most 40% of the briefing slots while authorization findings are waiting, so the A/B work stays on top.
+- One finding per (type, endpoint, parameter or header name), however many requests showed it.
+- Verify by hand: `show ps_<id>` names the parameter, header, cookie or key and what was seen (value kind, context, pattern), never the value. Open your own capture to see the value, and use an approved manual request (or `replay`) to confirm.
+- `passive:` in `config.yaml`: `trusted_origins` (expected CORS origins), `ignore_params`, `jwt_max_lifetime`, `privilege_fields`, `max_per_type`, `enabled`.
+- Captures imported before v1.2 only get the CORS, CSP, `alg: none` and mass-assignment signals; re-import them for the rest (`status` says how many).
 
 ## 3. Controlled replay and verification
 
@@ -169,7 +193,8 @@ Rules:
   - WebSockets and mutations are blocked by default.
   - GET is never assumed safe: URLs, link texts, accessible names and form or button intent are checked against the denylist (`logout`, `delete`, `revoke`, `reset`, …).
   - Service workers are blocked, so nothing bypasses the guard.
-- **Zero-PII discovery plan.** `discovery-plan.json` and `coverage.json` hold route templates, query key names, matched deny words and counts only. They contain no IDs, query values, link texts, headers, cookies or bodies.
+- **Zero-PII discovery plan.** `discovery-plan.json` and `coverage.json` hold route templates, query key names, structural click selectors, matched deny words and counts only. They contain no IDs, query values, link or button texts, headers, cookies or bodies.
+- **Value-free passive facts.** The v1.2 detectors read facts taken in memory before redaction; SQLite keeps only names, kinds and pattern IDs (`captures.passive_facts`), never values, cookies or tokens.
 - **Redaction at rest.**
   - Secrets, emails, phones and JWTs are redacted before SQLite.
   - Concrete IDs are stored as `{id}` plus a per-project keyed hash.
