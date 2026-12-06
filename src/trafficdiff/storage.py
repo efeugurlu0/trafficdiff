@@ -30,6 +30,12 @@ Schema history (`PRAGMA user_version`):
   review state of replay findings (`anomalies.reviewed` stays the review state
   of diff findings). `migrate_v4_to_v5` backfills both ID columns in one
   transaction, never rewrites existing evidence, and is idempotent.
+- v6: passive signal engine (v1.2). `captures` gain `passive_facts` (value-free
+  JSON extracted in memory before Phase A redaction: parameter / cookie / key
+  names, value kinds, pattern IDs and JSON paths, never a value) and
+  `facts_version` (0 = imported before v1.2, so fact-based detectors skip it).
+  `migrate_v5_to_v6` only adds the two defaulted columns, in one transaction,
+  and is idempotent; no existing row is rewritten.
 """
 
 from __future__ import annotations
@@ -53,7 +59,7 @@ from trafficdiff.identity import (
     template_path,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -266,6 +272,11 @@ _V5_OBJECTS = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_anomalies_finding ON anomalies(project_id, finding_id)",
     "CREATE INDEX IF NOT EXISTS idx_replay_results_finding ON replay_results(project_id, finding_id)",
 )
+# v6: passive signal facts (value-free; see passive/facts.py)
+_V6_COLUMNS = (
+    ("captures", "passive_facts", "TEXT NOT NULL DEFAULT '{}'"),
+    ("captures", "facts_version", "INTEGER NOT NULL DEFAULT 0"),
+)
 REVIEW_PRIORITIES = ("R0", "R1", "R2", "R3")
 NOTE_MAX_LEN = 500
 
@@ -312,6 +323,9 @@ class CaptureIn:
     # v4: where the exchange came from; replay rows are hidden from passive commands by default
     origin: str = field(default="capture", kw_only=True)
     replay_run_id: int | None = field(default=None, kw_only=True)
+    # v6: value-free passive facts extracted before redaction; facts_version 0 = none extracted
+    passive_facts: dict[str, Any] = field(default_factory=dict, kw_only=True)
+    facts_version: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,6 +475,9 @@ def migrate(conn: sqlite3.Connection) -> None:
         migrate_v3_to_v4(conn)
     if version < 5:
         migrate_v4_to_v5(conn)
+    # v6 builds on v5: only run it once the database really is at v5
+    if conn.execute("PRAGMA user_version;").fetchone()[0] == 5:
+        migrate_v5_to_v6(conn)
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -557,6 +574,17 @@ def migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
     _in_transaction(conn, _apply_v5, 5, "v4 -> v5")
 
 
+def migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
+    """Upgrade user_version 5 -> 6: passive fact columns only. Idempotent and all-or-nothing."""
+    _in_transaction(conn, _apply_v6, 6, "v5 -> v6")
+
+
+def _apply_v6(conn: sqlite3.Connection) -> None:
+    for table, column, ddl in _V6_COLUMNS:
+        if column not in _columns(conn, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def _apply_v5(conn: sqlite3.Connection) -> None:
     for table, column, ddl in _V5_COLUMNS:
         if column not in _columns(conn, table):
@@ -645,7 +673,19 @@ def _capture(row: sqlite3.Row) -> CaptureRow:
         jwt_metadata=tuple(json.loads(row["jwt_metadata"] or "[]")),
         origin=row["origin"],
         replay_run_id=row["replay_run_id"],
+        passive_facts=_facts(row),
+        facts_version=int(row["facts_version"] or 0) if "facts_version" in row.keys() else 0,
     )
+
+
+def _facts(row: sqlite3.Row) -> dict[str, Any]:
+    if "passive_facts" not in row.keys():
+        return {}
+    try:
+        data = json.loads(row["passive_facts"] or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _endpoint(row: sqlite3.Row) -> EndpointRow:
@@ -764,8 +804,8 @@ class Repository:
                                       response_headers, response_mime, response_body, imported_at,
                                       graphql_operation, request_key_paths, endpoint_identity,
                                       concrete_resource_hash, status_class, jwt_metadata, origin,
-                                      replay_run_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      replay_run_id, passive_facts, facts_version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project_id, endpoint_id, cap.role_label, cap.source_file, cap.method, scrub_url(cap.url),
@@ -778,6 +818,7 @@ class Repository:
                     cap.endpoint_identity or template_path(cap.path), resource,
                     status_class(cap.status_code), json.dumps(list(cap.jwt_metadata), sort_keys=True),
                     cap.origin, cap.replay_run_id,
+                    json.dumps(cap.passive_facts, sort_keys=True, separators=(",", ":")), cap.facts_version,
                 ),
             )
         return int(cur.lastrowid or 0)
@@ -972,7 +1013,7 @@ class Repository:
                         "WHERE project_id = ? AND finding_id = ? AND reviewed = 0", (ts, project_id, fid))
                 if fid.startswith("df_") and note is None:
                     continue  # diff review state lives in anomalies; nothing else to record
-                reviewed_at = ts if (mark and fid.startswith("rp_")) else None
+                reviewed_at = ts if (mark and fid.startswith(("rp_", "ps_"))) else None
                 self.conn.execute(
                     """
                     INSERT INTO finding_reviews (project_id, finding_id, reviewed_at, note, updated_at)
