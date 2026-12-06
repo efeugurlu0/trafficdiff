@@ -1,6 +1,6 @@
 # TrafficDiff workflow runbook
 
-This runbook covers the end-to-end TrafficDiff v1.1 workflow, from browser capture to manual verification. Use it only on programs and hosts you are explicitly authorized to test.
+This runbook covers the end-to-end TrafficDiff v1.3 workflow, from browser capture to manual verification and a report draft. Use it only on programs and hosts you are explicitly authorized to test.
 
 TrafficDiff never issues vulnerability verdicts. Every output is a pointer for manual review.
 
@@ -10,6 +10,7 @@ TrafficDiff never issues vulnerability verdicts. Every output is a pointer for m
 | 1. Capture | `capture` (Role A, then Role B with `--plan`) | yes: a guarded, read-only-by-default browser walk |
 | 2. Analysis | `status` → `export --profile claude` → `show` → `mark-reviewed` | no |
 | 3. Replay and verification | `replay` (dry-run) → `replay --allow-active` → manual check | only with `--allow-active` |
+| 4. Report draft | `report <finding_id>` after manual verification | no |
 
 ## 0. Setup
 
@@ -118,7 +119,7 @@ Run Phase 2 after at least two roles are imported. Every command in this phase i
 trafficdiff matrix -p demo --roles A,B,unauth            # Authorization Boundary Matrix (optional overview)
 trafficdiff status -p demo                               # Layer 1: counts and finding IDs only
 trafficdiff export -p demo --profile claude --unreviewed-only [--priority R0,R1] [--limit 20] [-o brief.md] \
-  [--category authz|ssrf|xss|cors|exposure|all] [--min-confidence low|medium|high]
+  [--category authz|ssrf|xss|cors|exposure|surface|js|all] [--min-confidence low|medium|high]
 trafficdiff show df_<id> -p demo                         # Layer 3: one finding, structure and templates
 trafficdiff show ps_<id> -p demo                         # v1.2 passive candidate: type, name, value-free evidence
 trafficdiff mark-reviewed df_<id> -p demo --note "checked: same tenant" [--dry-run]
@@ -155,6 +156,27 @@ Alongside the authorization findings (`df_`, `rp_`, category `authz`), the passi
 - `passive:` in `config.yaml`: `trusted_origins` (expected CORS origins), `ignore_params`, `jwt_max_lifetime`, `privilege_fields`, `max_per_type`, `enabled`.
 - Captures imported before v1.2 only get the CORS, CSP, `alg: none` and mass-assignment signals; re-import them for the rest (`status` says how many).
 
+### JS leads and attack surface (v1.3)
+
+`import` and `capture` also mine same-origin scripts in memory (JS responses, inline script blocks, and in `capture` the scripts the guard fetches for the browser; they are never added to the HAR). Only value-free facts are kept.
+
+| Category | Types |
+|---|---|
+| `js` | `js_hidden_endpoint` (API path in a script, never seen in traffic), `js_graphql_operation` (operation named in a script, never observed), `js_feature_flag` |
+| `exposure` | `js_secret_pattern` (pattern ID only: AWS / Stripe / GitHub / Slack / SendGrid keys, PEM keys, hard-coded tokens) |
+| `surface` | `upload_or_import_sink`, `xml_xxe_surface`, `oauth_sso_surface`, `graphql_surface`, `ssrf_renderer_sink` |
+
+```bash
+trafficdiff status -p demo --category js,surface
+trafficdiff export -p demo --profile claude --category js,surface --unreviewed-only
+trafficdiff show ps_<id> -p demo        # names the script route, path / operation / flag, never a value
+```
+
+- Hidden endpoints are the best place to start an authorization check: request them by hand with each role, read-only methods first.
+- For a secret pattern, open the script locally, identify the provider and report the key type and permissions, never the key.
+- Surface findings say where to look (file parsing, XML parsers, the login flow, GraphQL resolvers, server-side renderers). The checks are manual and payload-free, within the program rules.
+- `passive:` adds `js_mining`, `js_max_bytes` (default 2 MiB, larger scripts are skipped and counted), `js_api_prefixes` and `js_ignore_paths`. `capture` prints the mined counts and writes them to `coverage.json` (`js`).
+
 ## 3. Controlled replay and verification
 
 `capture` deletes its HAR after import, by design. `replay` reads a capture file you provide, for example a Burp or browser export of the specific requests to re-test.
@@ -180,6 +202,21 @@ Rules:
 - **Exit codes.** 3 safety stop, 4 transport failure, 5 target pushback (429, or 503 with Retry-After). Investigate before re-running.
 - **Verification is manual.** Reproduce the behaviour yourself with the display-only templates from `show`, confirm impact within the program rules, then record the outcome with `mark-reviewed --note`. TrafficDiff output alone is never a finding.
 
+## 4. Report draft (v1.3)
+
+After you have reproduced a lead by hand, generate the draft and finish it yourself:
+
+```bash
+trafficdiff report df_<id> -p demo --out reports/idor-orders.md
+trafficdiff report ps_<id> -p demo --json
+trafficdiff report rp_<id> -p demo --include-replay
+```
+
+- Every report is marked `[DRAFT]` and says `Severity: <SET AFTER VERIFICATION>` with a typical range for the class. Set the severity from what you confirmed, not from the draft.
+- Sections: summary, severity / impact, affected endpoint, redacted evidence (role comparison or passive signal), numbered manual verification steps with the display-only request template, remediation, CWE references and your review note.
+- Placeholders (`<ROLE_B_AUTH>`, `<ROLE_B_COOKIE>`, `<RESOURCE_ID>`, `<VALUE>`) stay placeholders: add your own redacted proof before submitting.
+- If the rendered report fails the secret / concrete-ID check, nothing is printed or written (exit 1).
+
 ## Security and privacy invariants
 
 - **No raw HAR exposure.** Capture HARs exist only in `.trafficdiff/tmp/capture-*/` during a run. They are imported through Phase A redaction before SQLite and deleted in a `finally` block, also on import failure, browser failure and Ctrl+C. Raw HAR content is never printed. This is ordinary file deletion, not a secure erase; use full-disk encryption if that matters.
@@ -194,7 +231,9 @@ Rules:
   - GET is never assumed safe: URLs, link texts, accessible names and form or button intent are checked against the denylist (`logout`, `delete`, `revoke`, `reset`, …).
   - Service workers are blocked, so nothing bypasses the guard.
 - **Zero-PII discovery plan.** `discovery-plan.json` and `coverage.json` hold route templates, query key names, structural click selectors, matched deny words and counts only. They contain no IDs, query values, link or button texts, headers, cookies or bodies.
-- **Value-free passive facts.** The v1.2 detectors read facts taken in memory before redaction; SQLite keeps only names, kinds and pattern IDs (`captures.passive_facts`), never values, cookies or tokens.
+- **Value-free passive facts.** The v1.2 / v1.3 detectors read facts taken in memory before redaction; SQLite keeps only names, kinds, buckets and pattern IDs (`captures.passive_facts`, `script_facts`), never values, cookies, tokens, file names or script bodies taken by `capture`.
+- **Provider secrets masked.** Phase A replaces well-known provider secrets (AWS, Stripe, GitHub, Slack, SendGrid, Google keys, PEM private keys) in any stored text with `[SECRET]` and fails closed if one is left.
+- **Report drafts are checked.** `report` output passes the same fail-closed value check as the templates before anything is printed or written.
 - **Redaction at rest.**
   - Secrets, emails, phones and JWTs are redacted before SQLite.
   - Concrete IDs are stored as `{id}` plus a per-project keyed hash.

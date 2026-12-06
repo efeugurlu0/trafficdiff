@@ -135,3 +135,26 @@ def test_unknown_key_and_bad_yaml_rejected(tmp_path: Path) -> None:
         load_config(_write(tmp_path, "scope: [unclosed"))
     with pytest.raises(ConfigError):
         load_config(tmp_path / "missing.yaml")
+
+
+def test_v13_js_miner_settings(tmp_path) -> None:
+    import pytest
+    import yaml
+
+    from trafficdiff.config import ConfigError, load_config
+
+    root = Path(__file__).resolve().parent.parent
+    base = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
+    cfg = load_config(root / "config.yaml").passive
+    assert cfg.js_mining is True and cfg.js_max_bytes == 2 * 1024 * 1024
+    assert cfg.js_api_prefixes == [] and cfg.js_ignore_paths == []
+    for bad in ({"js_api_prefixes": ["api v2"]}, {"js_ignore_paths": ["re:("]}, {"js_max_bytes": 10}):
+        data = {**base, "passive": {**base["passive"], **bad}}
+        p = tmp_path / "c.yaml"
+        p.write_text(yaml.safe_dump(data), encoding="utf-8")
+        with pytest.raises(ConfigError):
+            load_config(p)
+    data = {**base, "passive": {**base["passive"], "js_api_prefixes": ["/Svc2/"]}}
+    p = tmp_path / "ok.yaml"
+    p.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert load_config(p).passive.js_api_prefixes == ["svc2"]

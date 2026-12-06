@@ -34,7 +34,7 @@ export:
 
 storage:
   db_path: .trafficdiff/trafficdiff.db
-  # schema versioned via PRAGMA user_version = 4 (older databases upgrade on open)
+  # schema versioned via PRAGMA user_version = 7 (older databases upgrade on open)
 
 signals:
   # Optional literal canary strings planted in Role A data (min 4 chars); only keyed hashes are stored
@@ -94,7 +94,8 @@ capture:
 
 passive:
   # v1.2 passive signal engine: SSRF / open redirect, reflection + CSP, CORS / cookies / JWT,
-  # data exposure, mass assignment hints. Computed from captured traffic; zero requests sent.
+  # data exposure, mass assignment hints; v1.3 adds JS leads and attack-surface sinks.
+  # Computed from captured traffic; zero requests sent.
   # Candidates for manual review only, never vulnerability verdicts.
   enabled: true
   trusted_origins: []       # CORS Origins whose reflection is expected, e.g. ["https://app.example.com"]
@@ -102,3 +103,9 @@ passive:
   jwt_max_lifetime: 86400   # seconds (exp - iat) before `long_lifetime` is noted
   privilege_fields: []      # added to the built-in list (is_admin, role, permissions, owner_id, ...)
   max_per_type: 50          # findings kept per type (lowest confidence dropped first)
+  # v1.3 JS bundle miner + attack-surface radar: same-origin scripts are read in memory during
+  # import / capture (never added to the HAR); only value-free facts are stored.
+  js_mining: true           # hidden API paths, secret pattern IDs, GraphQL operation and feature-flag names
+  js_max_bytes: 2097152     # scripts larger than this are skipped (counted in coverage.json)
+  js_api_prefixes: []       # added to the built-in API prefixes, e.g. ["/svc2/"]
+  js_ignore_paths: []       # hidden-endpoint paths never reported: glob or "re:" regex, e.g. ["/api/v1/health*"]

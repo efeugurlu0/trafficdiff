@@ -41,7 +41,7 @@ def ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 
 
 def test_golden_comes_from_v04() -> None:
-    assert GOLDEN["_version"] == "0.4.0" and __version__ == "1.2.0"
+    assert GOLDEN["_version"] == "0.4.0" and __version__ == "1.3.0"
 
 
 def test_legacy_outputs_are_byte_identical_to_v04(ws: Path) -> None:
@@ -75,7 +75,7 @@ def test_replay_results_json_shape_is_unchanged(ws: Path) -> None:
 def test_python_dash_m_entry_point(ws: Path) -> None:
     r = subprocess.run([sys.executable, "-m", "trafficdiff", "--version"], capture_output=True, text=True,
                        check=False, cwd=ws)
-    assert r.returncode == 0 and r.stdout.strip() == "1.2.0"
+    assert r.returncode == 0 and r.stdout.strip() == "1.3.0"
     r = subprocess.run([sys.executable, "-m", "trafficdiff", "status", "-p", "demo"], capture_output=True, text=True,
                        check=False, cwd=ws)
     assert r.returncode == 0 and "project demo" in r.stdout

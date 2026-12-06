@@ -30,6 +30,15 @@ same `status` → `export --profile claude` → `show` → `mark-reviewed` workf
 `--category` and `--min-confidence` filters. They are candidates for manual review,
 never verdicts.
 
+v1.3 closes the loop from capture to a submission draft, still with zero extra requests:
+a **passive JS bundle miner** reads same-origin scripts in memory (during `import` and
+`capture`, before redaction, never added to the HAR) and keeps only value-free facts:
+API paths the UI never called, secret *pattern IDs*, unseen GraphQL operations and
+feature-flag names. An **attack-surface radar** maps high-value sinks (file upload /
+import / export, XML / SOAP / SVG parsers, OAuth / SAML flows, GraphQL introspection and
+mutations, PDF / screenshot / webhook renderers). `trafficdiff report <finding_id>`
+writes a redacted, `[DRAFT]` bug-bounty report (Markdown or JSON) for any finding.
+
 **Runbook:** the end-to-end workflow (setup, capture, analysis, controlled replay
 and manual verification, security invariants) is in [docs/WORKFLOW.md](docs/WORKFLOW.md).
 
@@ -83,7 +92,7 @@ import ─▶ redact (Phase A) ─▶ SQLite + inventory      trafficdiff import
 | `config` | YAML + Pydantic schema, anchored host allowlist, noise and review settings |
 | `identity` | Explicit identity model: endpoint, method, operation, concrete resource hash, auth context, outcome |
 | `importer` | Pure HAR and Burp XML parsers (plain/base64, gzip/deflate/chunked; DTD/XXE rejected), format auto-detection |
-| `storage` | SQLite schema (`PRAGMA user_version` 4, transactional, idempotent v1 → v2 → v3 → v4 migrations), repository layer |
+| `storage` | SQLite schema (`PRAGMA user_version` 7, transactional, idempotent v1 → ... → v7 migrations), repository layer |
 | `graphql` | Batched GraphQL request decomposition, response items paired by index |
 | `noise` | Config-driven noise filters (paths, JSON paths, shared identifiers by HMAC) |
 | `inventory` | Path templating (`/users/42` → `/users/{id}`), GraphQL operation keys, endpoint grouping |
@@ -96,6 +105,8 @@ import ─▶ redact (Phase A) ─▶ SQLite + inventory      trafficdiff import
 | `observations` / `jwtmeta` | `passive_security_observation`: CORS, cache, JWT structure (alg, `kid` presence, claim names) |
 | `dedup` | `signature_id = sha256(method:endpoint:paths:types)[:16]`, occurrence counting |
 | `exporter` | Priority-based budget truncation, Markdown/JSON writers |
+| `passive/*` | v1.2 passive engine (`facts`, `engine`, `rules`); v1.3 `js_miner` (in-memory script facts), `js_leads`, `surface` (attack-surface facts + sink detectors) |
+| `report` / `report_text` | v1.3 redacted `[DRAFT]` bug-bounty report per finding (Markdown / JSON), fail-closed safety check |
 | `replay/*` | v0.4 controlled replay: `reader`, `hostguard`, `scrub`, `transport`, `runner`, `outcome`, `persist` (decoupled from the passive core) |
 | `cli` | `typer` commands wiring it all together |
 
@@ -417,7 +428,7 @@ trafficdiff mark-reviewed -p demo --category exposure --note "debug endpoint, re
   the Claude briefing slots while authorization findings are waiting.
 - **IDs.** `ps_` + 16 hex over (type, method, endpoint, name): stable across
   re-imports and runs; review state and notes work as for `df_` / `rp_`.
-- **Filters.** `--category authz|ssrf|xss|cors|exposure|all` (comma list) on
+- **Filters.** `--category authz|ssrf|xss|cors|exposure|surface|js|all` (comma list) on
   `status`, `export --profile claude` and `mark-reviewed`; `--category authz` is
   exactly the v1.1 view. `--min-confidence low|medium|high` (default `medium`)
   applies to passive findings only. `passive.enabled: false` turns the engine off.
@@ -425,6 +436,71 @@ trafficdiff mark-reviewed -p demo --category exposure --note "debug endpoint, re
   transaction, no row rewritten). CORS, CSP, `alg: none` and mass-assignment
   signals work on old captures; the others need a re-import, and `status` says
   how many captures that concerns.
+
+### JS bundle miner and attack-surface radar (v1.3)
+
+```bash
+trafficdiff import capture.har -p demo -l member             # "...; 3 scripts mined"
+trafficdiff status -p demo --category js,surface
+trafficdiff export -p demo --profile claude --category js --min-confidence low
+trafficdiff show ps_0abae377fa3cab33 -p demo
+```
+
+| Type | Category | Signal |
+|---|---|---|
+| `js_hidden_endpoint` | js | an API-shaped path (`/api/...`, `/v1/...`, `/admin...`, `/internal/...`, `/graphql`, ...) referenced in a same-origin script but never seen in captured traffic on any in-scope host; high for admin / internal / debug / export / config-like paths |
+| `js_secret_pattern` | exposure | a secret *pattern* in a script: AWS access key ID, Stripe live key, GitHub / Slack / SendGrid token, Slack webhook, PEM private key, hard-coded Bearer-scheme / Basic-auth / JWT literals, Google API key (low). Only the pattern ID and a count are stored |
+| `js_graphql_operation` | js | a GraphQL operation named in a script (document, compiled AST or `operationName`) that was never observed; high for privileged-sounding mutations |
+| `js_feature_flag` | js | a feature-flag name read through a known SDK call shape; medium for admin / internal / beta / debug / bypass-like names, otherwise low |
+| `upload_or_import_sink` | surface | multipart file upload (high for SVG / XML / HTML / archive / office types), file / path parameters (high when the request already carries `../`), import / export routes |
+| `xml_xxe_surface` | surface | XML / SOAP / SVG request bodies (high on writes or with a DOCTYPE), SVG / XML uploads, exposed WSDL |
+| `oauth_sso_surface` | surface | authorization request without `state` (high), `redirect_uri` over http (high), implicit / hybrid flow, SAML endpoints, code flow without PKCE (low) |
+| `graphql_surface` | surface | introspection answered (high), field suggestions in errors, a mutation answered 2xx without errors for an unauthenticated role (high) |
+| `ssrf_renderer_sink` | surface | PDF / render / screenshot / preview / webhook / import routes taking a URL (high on writes) or HTML (SSTI) parameter; URL parameters already reported as `ssrf_candidate` are not repeated |
+
+- **What is stored.** Script facts live in their own table (`script_facts`, schema v7),
+  keyed by role, host and templated script route (`main.3f9a...e1.js` → `main.{hash}.js`):
+  templated paths (`{id}` for numeric / UUID / hex / e-mail-like / opaque segments,
+  `${...}` and `:param`), pattern IDs with counts, operation and flag names. A string
+  that still looks like a value is dropped. Scripts never become capture rows or
+  inventory endpoints. Surface facts reuse `captures.passive_facts` (facts version 2):
+  file extensions from an allowlist, content-type buckets, booleans, parameter names.
+- **False-positive control.** String literals only; an API-prefix allowlist
+  (`passive.js_api_prefixes` adds more); static files, regex / glob syntax and bare
+  prefixes (`/api/v1`) are rejected; placeholder, test and publishable keys
+  (`AKIA...EXAMPLE`, `sk_test_`, `pk_live_`, `your_token`) are ignored; PEM headers
+  count only with a key body behind them; "hidden" compares the path on every in-scope
+  host; `passive.js_ignore_paths` silences known paths.
+- **Caps.** Scripts over `passive.js_max_bytes` (default 2 MiB) are skipped and
+  counted; at most 20,000 candidate literals per script and a cap per fact list. The
+  scan is deterministic and linear. `capture` prints and writes the counts
+  (`coverage.json` → `js`).
+- **Provider secrets are masked at rest.** Since v1.3, Phase A also replaces well-known
+  provider secrets (the shapes above) anywhere in stored text with `[SECRET]` and fails
+  closed if one is left, so an imported script or HTML page never keeps them.
+- **Older databases.** Opening a v1.2 database adds the `script_facts` table (one
+  transaction, no row rewritten). OAuth query keys and GraphQL introspection /
+  suggestion text work on old captures; JS leads and the other surface facts need a
+  re-import.
+
+### Bounty report drafts (v1.3)
+
+```bash
+trafficdiff report df_3f9a8b7c6d5e4f21 -p demo                 # Markdown to stdout
+trafficdiff report ps_0abae377fa3cab33 -p demo --out reports/hidden-admin.md
+trafficdiff report rp_1a2b3c4d5e6f7a8b -p demo --include-replay --json
+```
+
+Every report is a **draft**: `[DRAFT]` title, a banner saying the lead must be reproduced
+by hand on an authorized program, `Severity: <SET AFTER VERIFICATION>` plus a typical
+range for the class (TrafficDiff never asserts a severity), the class and CWE, Review
+Priority, review state, affected endpoint, redacted evidence (role comparison with
+statuses, differing JSON paths and response shapes, or the passive signal with its
+value-free evidence), numbered payload-free verification steps with the display-only
+request template (`<ROLE_B_AUTH>`, `<ROLE_B_COOKIE>`, `<RESOURCE_ID>`, `<VALUE>`
+placeholders), remediation, and the analyst note. The rendered report goes through the
+same fail-closed check as the templates; if anything value-like is left, nothing is
+printed or written (exit 1).
 
 ### Noise filtering
 
@@ -544,6 +620,10 @@ A finding for the `json_schema_diff.json` scenario (Role A's users carry
 - **v1.0 outputs.** `status`, the Claude briefing (md/json), `show` (text/json) and
   every `curl` / raw HTTP template are canary-tested for secrets and concrete IDs;
   review notes are redacted before storage.
+- **v1.3 outputs.** JS mining, surface facts and `report` (Markdown / JSON / `--out`)
+  are canary-tested with keys, tokens, e-mails, user IDs, file names, XML bodies,
+  OAuth / SAML values and renderer URLs: none reaches SQLite facts or any output, and
+  provider secrets never reach SQLite at all.
 - **Zero-secret leak suite.** Canary secrets in headers, cookies, URLs, JSON,
   multipart, base64, JWTs, GraphQL batches and Burp XML are searched for in the
   SQLite file and its `-wal`/`-shm` files (WAL mode), Markdown/JSON reports,
