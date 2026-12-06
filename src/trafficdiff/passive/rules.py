@@ -28,10 +28,16 @@ OAUTH_SURFACE = "oauth_sso_surface"
 GRAPHQL_SURFACE = "graphql_surface"
 RENDERER_SINK = "ssrf_renderer_sink"
 SURFACE_TYPES: tuple[str, ...] = (UPLOAD_SINK, XXE_SURFACE, OAUTH_SURFACE, GRAPHQL_SURFACE, RENDERER_SINK)
+# v1.3 JS bundle leads (script_facts)
+JS_HIDDEN_ENDPOINT = "js_hidden_endpoint"
+JS_SECRET = "js_secret_pattern"
+JS_GRAPHQL_OPERATION = "js_graphql_operation"
+JS_FEATURE_FLAG = "js_feature_flag"
+JS_TYPES: tuple[str, ...] = (JS_HIDDEN_ENDPOINT, JS_SECRET, JS_GRAPHQL_OPERATION, JS_FEATURE_FLAG)
 
 PASSIVE_TYPES: tuple[str, ...] = (
     OPEN_REDIRECT, SSRF, XSS_REFLECTION, WEAK_CSP, CORS_MISCONFIG, SESSION_COOKIE, JWT_WEAKNESS,
-    DATA_EXPOSURE, MASS_ASSIGNMENT, *SURFACE_TYPES,
+    DATA_EXPOSURE, MASS_ASSIGNMENT, *SURFACE_TYPES, *JS_TYPES,
 )
 CATEGORY_OF: dict[str, str] = {
     OPEN_REDIRECT: "ssrf", SSRF: "ssrf",
@@ -39,8 +45,30 @@ CATEGORY_OF: dict[str, str] = {
     CORS_MISCONFIG: "cors", SESSION_COOKIE: "cors", JWT_WEAKNESS: "cors",
     DATA_EXPOSURE: "exposure", MASS_ASSIGNMENT: "exposure",
     **{t: "surface" for t in SURFACE_TYPES},
+    JS_HIDDEN_ENDPOINT: "js", JS_GRAPHQL_OPERATION: "js", JS_FEATURE_FLAG: "js",
+    JS_SECRET: "exposure",  # leaked data, wherever it was found
 }
-CATEGORIES: tuple[str, ...] = ("authz", "ssrf", "xss", "cors", "exposure", "surface")
+CATEGORIES: tuple[str, ...] = ("authz", "ssrf", "xss", "cors", "exposure", "surface", "js")
+
+# words that make a JS lead worth a closer look (whole tokens; camelCase and separators split)
+JS_SENSITIVE_PATH_WORDS = frozenset({
+    "admin", "admins", "administrator", "internal", "debug", "private", "actuator", "staff", "superuser", "sudo",
+    "impersonate", "impersonation", "backup", "backups", "export", "exports", "config", "configuration",
+    "swagger", "openapi", "docs", "metrics", "graphql", "gql", "secret", "secrets", "keys", "token", "tokens",
+    "manage", "management", "console", "root", "system", "sys", "audit", "billing", "payout", "payouts",
+    "role", "roles", "permission", "permissions", "tenants", "env", "dump", "migrate",
+})
+JS_SENSITIVE_OP_WORDS = frozenset({
+    "admin", "delete", "remove", "role", "roles", "permission", "permissions", "impersonate", "invite", "transfer",
+    "payout", "refund", "grant", "revoke", "promote", "elevate", "superuser", "staff", "owner", "ownership",
+    "password", "reset", "verify", "billing", "credit", "credits", "balance", "approve", "ban", "suspend",
+    "token", "apikey", "secret", "tenant", "org", "organization", "member", "members", "export", "import",
+})
+JS_SENSITIVE_FLAG_WORDS = frozenset({
+    "admin", "internal", "beta", "debug", "staff", "experimental", "bypass", "impersonate", "impersonation",
+    "unreleased", "dev", "developer", "test", "testing", "preview", "hidden", "secret", "superuser", "override",
+    "legacy", "unsafe", "god", "sudo", "qa",
+})
 CONFIDENCES: tuple[str, ...] = ("high", "medium", "low")
 CONFIDENCE_RANK = {c: i for i, c in enumerate(CONFIDENCES)}
 

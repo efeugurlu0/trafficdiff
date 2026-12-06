@@ -157,7 +157,7 @@ def from_passive(p: PassiveFinding, review: tuple[str | None, str | None] | None
 
 
 def load_passive(repo: Repository, project_id: int, settings: PassiveSettings) -> PassiveResult:
-    return passive_findings(repo.list_captures(project_id), settings)
+    return passive_findings(repo.list_captures(project_id), settings, repo.list_script_facts(project_id))
 
 
 def load_findings(repo: Repository, project_id: int, include_replay: bool = False,

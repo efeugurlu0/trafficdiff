@@ -33,7 +33,7 @@ from trafficdiff.importer import CapturedExchange
 from trafficdiff.inventory import endpoint_key
 from trafficdiff.observations import _cors_check, _header
 from trafficdiff.passive import rules as R
-from trafficdiff.passive import surface
+from trafficdiff.passive import js_leads, surface
 from trafficdiff.passive.facts import csp_fact
 from trafficdiff.priority import R2, R3
 from trafficdiff.signals import WRITE_METHODS, leaf_name, mass_assignment_candidates, resource_family
@@ -61,6 +61,10 @@ VERIFY_HINTS: dict[str, str] = {
     R.OAUTH_SURFACE: "Walk the login flow by hand: state binding, redirect_uri matching, PKCE and token delivery.",
     R.GRAPHQL_SURFACE: "Review the schema and resolver authorization by hand with each captured role.",
     R.RENDERER_SINK: "Check by hand (out-of-band, authorized only) what the renderer fetches or evaluates.",
+    R.JS_HIDDEN_ENDPOINT: "Request the path by hand with each captured role and compare (authorized only).",
+    R.JS_SECRET: "Open the script and judge whether the key is live and privileged; rotate-and-report if so.",
+    R.JS_GRAPHQL_OPERATION: "Check by hand whether each role can call this operation (authorized only).",
+    R.JS_FEATURE_FLAG: "Review what the flag unlocks and whether the server enforces it too.",
 }
 
 
@@ -72,6 +76,7 @@ class PassiveSettings:
     privilege_fields: tuple[str, ...] = R.PRIVILEGE_FIELDS
     max_per_type: int = DEFAULT_MAX_PER_TYPE
     unauth_roles: frozenset[str] = frozenset()     # normalized role labels meaning "no credentials" (v1.3)
+    js_ignore_paths: tuple[str, ...] = ()          # hidden-endpoint paths never reported (glob / re:)
 
 
 @dataclass(frozen=True)
@@ -362,8 +367,8 @@ def _mass_assignment(rows: Sequence[Any], s: PassiveSettings) -> Iterable[Hit]:
 
 # --- engine -----------------------------------------------------------------------------------
 
-def hits(rows: Sequence[Any], s: PassiveSettings) -> list[Hit]:
-    out: list[Hit] = []
+def hits(rows: Sequence[Any], s: PassiveSettings, scripts: Sequence[Any] = ()) -> list[Hit]:
+    out: list[Hit] = list(js_leads.hits(rows, scripts, s, Hit))  # v1.3 script_facts
     for row in rows:
         if getattr(row, "origin", "capture") != "capture":
             continue
@@ -417,10 +422,11 @@ class PassiveResult:
     captures_without_facts: int
 
 
-def passive_findings(rows: Sequence[Any], settings: PassiveSettings | None = None) -> PassiveResult:
-    """Deduplicated passive findings for stored (non-replay) captures, capped per type."""
+def passive_findings(rows: Sequence[Any], settings: PassiveSettings | None = None,
+                     scripts: Sequence[Any] = ()) -> PassiveResult:
+    """Deduplicated passive findings for stored (non-replay) captures and mined scripts, capped per type."""
     s = settings or PassiveSettings()
-    found = sorted(aggregate(hits(rows, s)), key=_order)
+    found = sorted(aggregate(hits(rows, s, scripts)), key=_order)
     kept: list[PassiveFinding] = []
     per_type: dict[str, int] = defaultdict(int)
     omitted: dict[str, int] = defaultdict(int)

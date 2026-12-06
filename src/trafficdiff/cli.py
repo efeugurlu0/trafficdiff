@@ -770,6 +770,7 @@ def _passive_settings(cfg: AppConfig) -> PassiveSettings | None:
         ignore_params=frozenset(passive_rules.norm_name(x) for x in p.ignore_params),
         jwt_max_lifetime=p.jwt_max_lifetime, privilege_fields=fields, max_per_type=p.max_per_type,
         unauth_roles=frozenset(passive_rules.norm_name(r) for r in cfg.review.unauthenticated_roles),
+        js_ignore_paths=tuple(p.js_ignore_paths),
     )
 
 

@@ -144,7 +144,9 @@ class Context:
                     break
         unauth = is_unauthenticated(role_label, self.unauth_roles)
         if row is None:
-            host = f.endpoint.split("/", 1)[0] if f.kind == "diff" else ""
+            # diff endpoints and v1.3 JS leads (no capture behind them) carry `host/path`
+            js_lead = f.kind == "passive" and not f.source.capture_ids and "/" in f.endpoint
+            host = f.endpoint.split("/", 1)[0] if f.kind == "diff" or js_lead else ""
             inp = TemplateInput(method=f.method, url=f"https://{host}" if host else "",
                                 path_template=path_of(f.endpoint.partition("::")[0]) or "/",
                                 graphql_operation=f.operation, role=role_label, unauthenticated=unauth,
