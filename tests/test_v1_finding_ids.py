@@ -128,7 +128,7 @@ def test_v4_to_v5_backfills_ids_and_preserves_data(tmp_path: Path, monkeypatch: 
     before = _snapshot(raw)
     raw.close()
     conn = connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
     assert _snapshot(conn) == before
     ids = conn.execute("SELECT signature_id, finding_id FROM anomalies").fetchall()
     assert all(fid == f"df_{sig}" for sig, fid in ids)
@@ -153,7 +153,7 @@ def test_v4_to_v5_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     conn.execute("PRAGMA user_version = 4")
     storage.migrate(conn)                          # replays v4 -> v5 over existing objects
     again = conn.execute("SELECT finding_id FROM anomalies UNION ALL SELECT finding_id FROM replay_results").fetchall()
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6 and first == again
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7 and first == again
     conn.close()
 
 
@@ -177,7 +177,7 @@ def test_interrupted_v5_migration_rolls_back(tmp_path: Path, monkeypatch: pytest
     raw.close()
     monkeypatch.setattr(storage, "_apply_v5", real)
     conn = connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
     conn.close()
 
 

@@ -113,7 +113,7 @@ def test_graphql_variables() -> None:
 
 def test_fresh_database_is_current_with_identity_view(tmp_path: Path) -> None:
     conn = connect(tmp_path / "t.db")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
     cols = {r[1] for r in conn.execute("PRAGMA table_info(captures)")}
     assert {"endpoint_identity", "concrete_resource_hash", "status_class", "jwt_metadata"} <= cols
     views = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='view'")}

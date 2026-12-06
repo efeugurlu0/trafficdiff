@@ -43,7 +43,7 @@ def test_v5_to_v6_adds_columns_and_keeps_rows(tmp_path: Path, monkeypatch: pytes
     before = raw.execute("SELECT id, url, request_headers, response_headers, response_body FROM captures").fetchall()
     raw.close()
     conn = connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6 and V6 <= _cols(conn)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7 and V6 <= _cols(conn)
     assert [tuple(r) for r in conn.execute(
         "SELECT id, url, request_headers, response_headers, response_body FROM captures")] == before
     (row,) = Repository(conn).list_captures(1)
@@ -61,7 +61,7 @@ def test_v5_to_v6_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     storage.migrate_v5_to_v6(conn)
     conn.execute("PRAGMA user_version = 5")
     storage.migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6 and V6 <= _cols(conn)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7 and V6 <= _cols(conn)
     conn.close()
 
 
@@ -82,7 +82,7 @@ def test_interrupted_v6_migration_rolls_back(tmp_path: Path, monkeypatch: pytest
     raw.close()
     monkeypatch.setattr(storage, "_apply_v6", real)
     conn = connect(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
     conn.close()
 
 

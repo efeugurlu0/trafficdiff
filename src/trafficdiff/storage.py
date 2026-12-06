@@ -36,6 +36,12 @@ Schema history (`PRAGMA user_version`):
   `facts_version` (0 = imported before v1.2, so fact-based detectors skip it).
   `migrate_v5_to_v6` only adds the two defaulted columns, in one transaction,
   and is idempotent; no existing row is rewritten.
+- v7: JS bundle miner (v1.3). New table `script_facts`: one row per (project, role,
+  host, templated script route) holding value-free facts mined in memory from a
+  same-origin script before redaction (templated API paths, secret *pattern IDs*,
+  GraphQL operation names, feature-flag names, counts). Scripts stay out of
+  `captures` / `endpoints` (capture never records them). `migrate_v6_to_v7` only
+  creates the table and its index, in one transaction, and is idempotent.
 """
 
 from __future__ import annotations
@@ -59,7 +65,7 @@ from trafficdiff.identity import (
     template_path,
 )
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -277,6 +283,25 @@ _V6_COLUMNS = (
     ("captures", "passive_facts", "TEXT NOT NULL DEFAULT '{}'"),
     ("captures", "facts_version", "INTEGER NOT NULL DEFAULT 0"),
 )
+# v7: value-free facts of same-origin scripts (see passive/js_miner.py)
+_V7_OBJECTS = (
+    """
+    CREATE TABLE IF NOT EXISTS script_facts (
+      id            INTEGER PRIMARY KEY,
+      project_id    INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      role_label    TEXT NOT NULL,
+      host          TEXT NOT NULL,
+      script_route  TEXT NOT NULL,
+      source        TEXT NOT NULL CHECK (source IN ('import','capture')),
+      facts         TEXT NOT NULL DEFAULT '{}',
+      facts_version INTEGER NOT NULL DEFAULT 1,
+      created_at    TEXT NOT NULL,
+      updated_at    TEXT NOT NULL,
+      UNIQUE(project_id, role_label, host, script_route)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_script_facts_project ON script_facts(project_id)",
+)
 REVIEW_PRIORITIES = ("R0", "R1", "R2", "R3")
 NOTE_MAX_LEN = 500
 
@@ -382,6 +407,20 @@ class EndpointRow:
 
 
 @dataclass(frozen=True, slots=True)
+class ScriptFactsRow:
+    """v7: value-free facts of one same-origin script for one role (never the script body)."""
+
+    id: int
+    project_id: int
+    role_label: str
+    host: str
+    script_route: str
+    source: str
+    facts: dict[str, Any]
+    facts_version: int
+
+
+@dataclass(frozen=True, slots=True)
 class SightingRow:
     """A keyed hash of an identifier seen in a capture's response body (never the value)."""
 
@@ -478,6 +517,8 @@ def migrate(conn: sqlite3.Connection) -> None:
     # v6 builds on v5: only run it once the database really is at v5
     if conn.execute("PRAGMA user_version;").fetchone()[0] == 5:
         migrate_v5_to_v6(conn)
+    if conn.execute("PRAGMA user_version;").fetchone()[0] == 6:
+        migrate_v6_to_v7(conn)
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -579,6 +620,16 @@ def migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
     _in_transaction(conn, _apply_v6, 6, "v5 -> v6")
 
 
+def migrate_v6_to_v7(conn: sqlite3.Connection) -> None:
+    """Upgrade user_version 6 -> 7: the `script_facts` table only. Idempotent and all-or-nothing."""
+    _in_transaction(conn, _apply_v7, 7, "v6 -> v7")
+
+
+def _apply_v7(conn: sqlite3.Connection) -> None:
+    for stmt in _V7_OBJECTS:
+        conn.execute(stmt)
+
+
 def _apply_v6(conn: sqlite3.Connection) -> None:
     for table, column, ddl in _V6_COLUMNS:
         if column not in _columns(conn, table):
@@ -676,6 +727,18 @@ def _capture(row: sqlite3.Row) -> CaptureRow:
         passive_facts=_facts(row),
         facts_version=int(row["facts_version"] or 0) if "facts_version" in row.keys() else 0,
     )
+
+
+def _dump_facts(facts: dict[str, Any]) -> str:
+    return json.dumps(facts, sort_keys=True, separators=(",", ":"))
+
+
+def _load_facts(text: str | None) -> dict[str, Any]:
+    try:
+        data = json.loads(text or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _facts(row: sqlite3.Row) -> dict[str, Any]:
@@ -863,6 +926,38 @@ class Repository:
         return [_capture(r) for r in rows]
 
     # --- identifier sightings (keyed hashes only) ---------------------------
+    # --- script facts (v7) ---------------------------------------------------
+    def upsert_script_facts(
+        self, project_id: int, role_label: str, host: str, script_route: str, source: str,
+        facts: dict[str, Any], facts_version: int,
+        merge: Any = None, now: str | None = None,
+    ) -> int:
+        """Insert or merge (`merge(old, new) -> facts`, default: replace) one script's facts."""
+        ts = now or utc_now()
+        with self.conn:
+            row = self.conn.execute(
+                "SELECT id, facts FROM script_facts WHERE project_id = ? AND role_label = ? AND host = ? "
+                "AND script_route = ?", (project_id, role_label, host, script_route)).fetchone()
+            if row is None:
+                cur = self.conn.execute(
+                    "INSERT INTO script_facts (project_id, role_label, host, script_route, source, facts, "
+                    "facts_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (project_id, role_label, host, script_route, source, _dump_facts(facts), facts_version, ts, ts))
+                return int(cur.lastrowid or 0)
+            old = _load_facts(row["facts"])
+            merged = merge(old, facts) if merge is not None else facts
+            self.conn.execute(
+                "UPDATE script_facts SET facts = ?, facts_version = ?, source = ?, updated_at = ? WHERE id = ?",
+                (_dump_facts(merged), facts_version, source, ts, row["id"]))
+            return int(row["id"])
+
+    def list_script_facts(self, project_id: int) -> list[ScriptFactsRow]:
+        rows = self.conn.execute(
+            "SELECT * FROM script_facts WHERE project_id = ? ORDER BY host, script_route, role_label, id",
+            (project_id,)).fetchall()
+        return [ScriptFactsRow(r["id"], r["project_id"], r["role_label"], r["host"], r["script_route"],
+                               r["source"], _load_facts(r["facts"]), int(r["facts_version"])) for r in rows]
+
     def identifier_key(self, project_id: int) -> bytes:
         """Per-project random HMAC key for identifier hashing (created on first use)."""
         row = self.conn.execute("SELECT hmac_key FROM project_keys WHERE project_id = ?", (project_id,)).fetchone()
