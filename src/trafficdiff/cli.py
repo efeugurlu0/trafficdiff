@@ -1163,6 +1163,11 @@ def _capture_text(out: CaptureOutcome) -> list[str]:
         f"{sum(b['count'] for b in r['blocked_actions'])} blocked actions, "
         f"{sum(b['count'] for b in r['blocked_requests'])} blocked requests",
     ]
+    if "clicks" in sm:
+        ck = sm["clicks"]
+        lines.append(f"clicks: {ck['clicked']} clicked, {ck['blocked']} blocked, {ck['skipped_cap']} over the cap; "
+                     f"{len(ck['routes_from_clicks'])} routes and {len(ck['api_calls_from_clicks'])} API calls "
+                     "revealed by clicks")
     if sm["stopped_by"] or sm["truncated"]:
         parts = [f"stopped by {sm['stopped_by']}"] if sm["stopped_by"] else []
         parts += [f"{len(v)} routes cut by {k}" for k, v in sorted(sm["truncated"].items())]
@@ -1237,6 +1242,12 @@ def capture(
     out_dir: Annotated[Path | None, typer.Option(
         "--out-dir", help="Where the plan and coverage go (default .trafficdiff/capture/<project>/<role>).")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print the coverage report as JSON.")] = False,
+    click_buttons: Annotated[bool | None, typer.Option(
+        "--click-buttons/--no-click-buttons",
+        help="v1.2: click safe UI controls (non-submit buttons, tabs, menu items, disclosure toggles); "
+             "never forms, submit or denylisted controls. Default: capture.click_buttons (off).")] = None,
+    max_clicks_per_page: Annotated[int | None, typer.Option(
+        "--max-clicks-per-page", help="Clicks per page with --click-buttons (default 10, max 25).")] = None,
 ) -> None:
     """Deterministic browser capture: manual login, guarded in-scope exploration, HAR -> import -> cleanup.
 
@@ -1244,7 +1255,7 @@ def capture(
     reaching each route only through links on their own pages.
     """
     from trafficdiff.capture.denylist import Denylist
-    from trafficdiff.capture.explorer import Limits
+    from trafficdiff.capture.explorer import MAX_CLICKS_HARD_CAP, ClickSettings, Limits
     from trafficdiff.capture.plan import PlanError, load_plan
     from trafficdiff.capture.policy import ScopeRules
     from trafficdiff.capture.routes import has_parameters, origin_of
@@ -1272,6 +1283,11 @@ def capture(
         max_duration=_limit("max_duration", max_duration, cc.max_duration, 10, 3600),
         samples_per_route=cc.samples_per_route,
     )
+    clicking = cc.click_buttons if click_buttons is None else click_buttons
+    if max_clicks_per_page is not None and not clicking:
+        _fail("--max-clicks-per-page needs --click-buttons", EXIT_USAGE)
+    clicks = ClickSettings(enabled=clicking, max_per_page=_limit(
+        "max_clicks_per_page", max_clicks_per_page, cc.max_clicks_per_page, 1, MAX_CLICKS_HARD_CAP))
     plan = None
     if plan_file is not None:
         try:
@@ -1316,7 +1332,7 @@ def capture(
     req = CaptureRequest(
         project=project, role=role, start_url=start_url, rules=rules, limits=limits,
         out_dir=out_dir or output_dir(root, project, role), login_url=login_url, manual_login=not no_login,
-        plan=plan,
+        plan=plan, clicks=clicks,
     )
     workspace = TempWorkspace(root)
     try:

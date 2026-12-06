@@ -22,6 +22,11 @@ DEFAULT_DENY_WORDS: tuple[str, ...] = (
     "logout", "signout", "sign-out", "delete", "remove", "destroy", "cancel",
     "revoke", "deactivate", "unsubscribe", "reset",
 )
+# v1.2: extra words checked only before a button click (never for links or URLs)
+CLICK_DENY_WORDS: tuple[str, ...] = (
+    "submit", "confirm", "save", "send", "pay", "purchase", "buy", "checkout", "order", "approve",
+    "accept", "publish", "transfer", "invite", "archive", "upload", "import",
+)
 _SUFFIXES = ("", "s", "d", "ed", "ing")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SPLIT = re.compile(r"[^a-z0-9]+")

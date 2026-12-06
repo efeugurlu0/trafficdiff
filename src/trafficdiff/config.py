@@ -380,6 +380,9 @@ class CaptureConfig(_Strict):
     allow_paths: list[str] = []   # navigation path prefixes (empty = the whole start origin)
     deny_paths: list[str] = []    # never navigated, even when under allow_paths
     login_hosts: list[str] = []   # extra hosts (e.g. an SSO provider) allowed during manual login only
+    # v1.2: opt-in safe button clicking (non-submit buttons, tabs, menu items, disclosure toggles)
+    click_buttons: bool = False
+    max_clicks_per_page: int = Field(default=10, ge=1, le=25)
 
     @field_validator("deny_words")
     @classmethod

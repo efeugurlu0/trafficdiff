@@ -4,6 +4,11 @@ Holds only normalized routes (templated path, query key names, templated hash
 route), how they link to each other, parameter positions, blocked actions with the
 matched deny word (never the link text), coverage counts and the limits used. No
 concrete IDs, query values, link texts, headers, cookies or bodies.
+
+v1.2 (`plan_version: 2`, only written when button clicking was on): `click_actions`
+lists each clicked control as route + structural signature + structural selector
+(tag / nth-of-type path) + kind. Never a button text, id or class. Version 1 plans
+still load.
 """
 
 from __future__ import annotations
@@ -19,7 +24,10 @@ from trafficdiff import __version__
 from trafficdiff.capture.explorer import OK, CrawlResult
 from trafficdiff.capture.routes import MAX_ROUTE_LEN, route_parameters
 
-PLAN_VERSION = 1
+PLAN_VERSION: Literal[1] = 1
+CLICK_PLAN_VERSION: Literal[2] = 2
+_SIGNATURE = r"^[0-9a-f]{12}$"
+_SELECTOR = r"^html(?:>[a-z0-9._\-]+:nth-of-type\(\d{1,5}\))*$"
 MAX_PLAN_BYTES = 5 * 1024 * 1024
 MAX_PLAN_ROUTES = 10_000
 
@@ -69,6 +77,18 @@ class RouteParams(_M):
     fragment_params: list[int] | None = None
 
 
+class ClickAction(_M):
+    route: str
+    signature: str = Field(pattern=_SIGNATURE)
+    selector: str = Field(pattern=_SELECTOR)
+    kind: Literal["button", "tab", "menuitem", "disclosure"]
+
+    @field_validator("route")
+    @classmethod
+    def _route(cls, value: str) -> str:
+        return _route_ok(value)
+
+
 class BlockedAction(_M):
     kind: str = Field(max_length=16)
     where: str = Field(max_length=MAX_ROUTE_LEN)
@@ -78,7 +98,7 @@ class BlockedAction(_M):
 
 
 class DiscoveryPlan(_M):
-    plan_version: Literal[1] = PLAN_VERSION
+    plan_version: Literal[1, 2] = PLAN_VERSION
     generator: str
     project: str
     source_role: str
@@ -91,11 +111,19 @@ class DiscoveryPlan(_M):
     blocked_actions: list[BlockedAction] = Field(max_length=MAX_PLAN_ROUTES)
     coverage: dict[str, object]
     limits: dict[str, float]
+    click_actions: list[ClickAction] = Field(default_factory=list, max_length=MAX_PLAN_ROUTES)
 
     @property
     def target_routes(self) -> list[str]:
         """Routes Role A reached successfully: what Role B tries to reach."""
         return sorted({r.route for r in self.normalized_routes if r.outcome == OK})
+
+    @property
+    def clicks_by_route(self) -> dict[str, set[str]]:
+        out: dict[str, set[str]] = {}
+        for c in self.click_actions:
+            out.setdefault(c.route, set()).add(c.signature)
+        return out
 
 
 def blocked_list(result: CrawlResult) -> list[dict[str, object]]:
@@ -110,13 +138,31 @@ def coverage_summary(result: CrawlResult) -> dict[str, object]:
     for route, why in sorted(result.discovered.items()):
         if why.startswith("truncated:"):
             truncated.setdefault(why.split(":", 1)[1], []).append(route)
-    return {
+    out: dict[str, object] = {
         "pages_visited": len(result.visits),
         "routes_visited": len(result.visited_routes),
         "routes_ok": len(result.ok_routes),
         "discovered_not_visited": len(result.discovered),
         "stopped_by": result.stopped_by,
         "truncated": truncated,
+    }
+    if result.clicks_enabled:
+        out["clicks"] = click_summary(result)
+    return out
+
+
+def click_summary(result: CrawlResult) -> dict[str, object]:
+    """Value-free click coverage: counts, normalized routes and `METHOD /route` API calls only."""
+    blocked = sum(n for (kind, _, _, _), n in result.blocked_actions.items() if kind == "click")
+    return {
+        "clicked": result.clicks,
+        "skipped_cap": result.clicks_skipped_cap,
+        "failed": result.clicks_failed,
+        "blocked": blocked,
+        "not_in_plan": result.clicks_not_in_plan,
+        "missing_from_plan": [{"route": r, "signature": s} for r, s in result.click_missing],
+        "routes_from_clicks": sorted(result.routes_from_clicks),
+        "api_calls_from_clicks": sorted(result.api_from_clicks),
     }
 
 
@@ -140,11 +186,17 @@ def build_plan(
         blocked_actions=[BlockedAction(**b) for b in blocked_list(result)],  # type: ignore[arg-type]
         coverage=coverage_summary(result),
         limits=limits,
+        plan_version=CLICK_PLAN_VERSION if result.clicks_enabled else PLAN_VERSION,
+        click_actions=[ClickAction(route=r, signature=sig, selector=sel, kind=k)  # type: ignore[arg-type]
+                       for r, sig, sel, k in sorted(set(result.click_actions))],
     )
 
 
 def plan_json(plan: DiscoveryPlan) -> str:
-    return json.dumps(plan.model_dump(mode="json", by_alias=True, exclude_none=True), indent=2, sort_keys=True) + "\n"
+    data = plan.model_dump(mode="json", by_alias=True, exclude_none=True)
+    if plan.plan_version == PLAN_VERSION and not plan.click_actions:
+        data.pop("click_actions", None)  # v1 plans stay byte-identical to v1.1
+    return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 
 def write_json(path: Path, text: str) -> None:

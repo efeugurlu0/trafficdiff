@@ -13,7 +13,8 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
-from trafficdiff.capture.explorer import Button, Form, Link, PageSnapshot
+from trafficdiff.capture.explorer import Button, Clickable, ClickResult, Form, Link, PageSnapshot
+from trafficdiff.capture.explorer import strip_anchor
 from trafficdiff.capture.guard import NetworkGuard
 from trafficdiff.capture.policy import MAX_REDIRECT_HOPS
 
@@ -24,6 +25,10 @@ INSTALL_HINT = (
 BROWSERS = ("chromium", "firefox", "webkit")
 MAX_TEXT = 200
 MAX_LINKS = 2000
+MAX_CLICKABLES = 300
+MAX_SELECTOR = 1000
+CLICK_TIMEOUT_MS = 3000
+CLICK_SETTLE_MS = 250
 
 # Collects only what the explorer needs; texts are capped and never persisted.
 _SNAPSHOT_JS = """() => {
@@ -49,8 +54,44 @@ _SNAPSHOT_JS = """() => {
     if (b.closest('form') || buttons.length >= 500) continue;
     buttons.push({text: cap(b.innerText || b.value), aria: aria(b)});
   }
-  return {links, forms, buttons};
-}""" % (MAX_TEXT, MAX_LINKS)
+  // v1.2 click candidates: structural selector only (tag + nth-of-type), never ids or classes
+  const path = (el) => {
+    const parts = [];
+    for (let n = el; n && n.nodeType === 1 && n !== document.documentElement; n = n.parentElement) {
+      let i = 1;
+      for (let s = n.previousElementSibling; s; s = s.previousElementSibling) if (s.tagName === n.tagName) i++;
+      parts.unshift(n.tagName.toLowerCase() + ':nth-of-type(' + i + ')');
+    }
+    return 'html>' + parts.join('>');
+  };
+  const clickables = [];
+  const SEL = 'button, [role=button], [role=tab], [role=menuitem], [aria-expanded=false]';
+  for (const el of document.querySelectorAll(SEL)) {
+    if (clickables.length >= %d) break;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    if (r.width <= 0 || r.height <= 0 || st.visibility === 'hidden' || st.display === 'none') continue;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+    const tag = el.tagName.toLowerCase();
+    clickables.push({selector: path(el), tag, type: (el.getAttribute('type') || '').toLowerCase(),
+      role: (el.getAttribute('role') || '').toLowerCase(), expanded: (el.getAttribute('aria-expanded') || ''),
+      in_form: !!el.closest('form'), is_link: !!el.closest('a[href]'), editable: !!el.isContentEditable,
+      text: cap(el.innerText || el.value), aria: aria(el), title: cap(el.getAttribute('title'))});
+  }
+  return {links, forms, buttons, clickables};
+}""" % (MAX_TEXT, MAX_LINKS, MAX_CLICKABLES)
+
+# Re-checked right before a click: the element must still be there and still be safe.
+_CLICK_CHECK_JS = """(sel) => {
+  const el = document.querySelector(sel);
+  if (!el) return 'gone';
+  const tag = el.tagName.toLowerCase();
+  const type = (el.getAttribute('type') || '').toLowerCase();
+  if (el.closest('form') || el.closest('a[href]') || el.isContentEditable) return 'unsafe';
+  if (['submit', 'reset', 'image', 'file'].includes(type) || tag === 'input' || tag === 'a') return 'unsafe';
+  if (el.disabled || el.getAttribute('aria-disabled') === 'true') return 'gone';
+  return 'ok';
+}"""
 
 
 class BrowserExtraMissing(RuntimeError):
@@ -93,7 +134,15 @@ def snapshot_from(data: Any, final_url: str, status: int | None) -> PageSnapshot
                   for x in data.get("forms", []) if isinstance(x, dict))
     buttons = tuple(Button(text=s(x.get("text")), aria=s(x.get("aria")))
                     for x in data.get("buttons", []) if isinstance(x, dict))
-    return PageSnapshot(final_url=final_url, status=status, links=links, forms=forms, buttons=buttons)
+    clickables = tuple(
+        Clickable(selector=x["selector"], tag=s(x.get("tag"))[:32], type=s(x.get("type"))[:16],
+                  role=s(x.get("role"))[:32], expanded=s(x.get("expanded"))[:8], in_form=bool(x.get("in_form")),
+                  is_link=bool(x.get("is_link")), editable=bool(x.get("editable")), text=s(x.get("text")),
+                  aria=s(x.get("aria")), title=s(x.get("title")))
+        for x in data.get("clickables", [])
+        if isinstance(x, dict) and isinstance(x.get("selector"), str) and len(x["selector"]) <= MAX_SELECTOR)
+    return PageSnapshot(final_url=final_url, status=status, links=links, forms=forms, buttons=buttons,
+                        clickables=clickables)
 
 
 class PlaywrightBrowser:
@@ -224,6 +273,49 @@ class PlaywrightBrowser:
             data = {}
         status = resp.status if resp is not None else None
         return snapshot_from(data, self.page.url, status)
+
+    def click(self, page_url: str, target: Clickable) -> ClickResult:
+        """Click one safe control on the current page, let XHR / fetch / DOM settle, report what
+        changed. The guard keeps blocking mutations and out-of-scope calls during the click."""
+        rec_before, blk_before = len(self.guard.recorded_log), sum(self.guard.blocked.values())
+        before = strip_anchor(self.page.url)
+        self.guard.clicking = True
+        try:
+            try:
+                check = self.page.evaluate(_CLICK_CHECK_JS, target.selector)
+            except Exception:  # noqa: BLE001
+                return ClickResult("error")
+            if check != "ok":
+                return ClickResult("unsafe" if check == "unsafe" else "gone")
+            try:
+                self.page.locator(f"css={target.selector}").first.click(timeout=CLICK_TIMEOUT_MS)
+            except Exception:  # noqa: BLE001 - messages may echo URLs: only the outcome is kept
+                return self._click_result("error", rec_before, blk_before)
+            try:
+                self.page.wait_for_timeout(CLICK_SETTLE_MS)
+                self.page.wait_for_load_state("networkidle", timeout=self.settle_ms)
+            except Exception:  # noqa: BLE001 - busy SPAs never go idle
+                pass
+        finally:
+            self.guard.clicking = False
+        after = strip_anchor(self.page.url)
+        if after != before:
+            # the click moved the page (navigation or pushState): report it and reopen the page
+            moved = self.page.url
+            self.goto(page_url)
+            return self._click_result("navigated", rec_before, blk_before, final_url=moved)
+        try:
+            data = self.page.evaluate(_SNAPSHOT_JS)
+        except Exception:  # noqa: BLE001
+            data = {}
+        links = snapshot_from(data, self.page.url, None).links
+        return self._click_result("ok", rec_before, blk_before, links=links)
+
+    def _click_result(self, outcome: str, rec_before: int, blk_before: int, *, links: tuple[Link, ...] = (),
+                      final_url: str = "") -> ClickResult:
+        calls = tuple(dict.fromkeys(self.guard.recorded_log[rec_before:]))
+        blocked = sum(self.guard.blocked.values()) - blk_before
+        return ClickResult(outcome, links=links, final_url=final_url, api_calls=calls, blocked_requests=blocked)
 
     def _navigate(self, url: str) -> Any:
         try:

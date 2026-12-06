@@ -138,3 +138,70 @@ def test_real_chromium_manual_login_keeps_guard_running(tmp_path):
     entries = json.loads((tmp_path / "login.har").read_text(encoding="utf-8"))["log"]["entries"]
     assert [e["request"]["url"] for e in entries] == [ORIGIN + "/orders"]
     assert "secret-login-pw" not in (tmp_path / "login.har").read_text(encoding="utf-8")
+
+
+CLICK_PAGES = {
+    "/app": """<html><body>
+      <div role="tablist"><button role="tab" onclick="fetch('https://api.target.com/v1/tabs/billing')">Billing
+        ZqSmokeButtonPII jane.roe@example.test</button></div>
+      <button aria-expanded="false" onclick="document.getElementById('d').innerHTML =
+        '<a href=&quot;/hidden&quot;>hidden</a>'; this.setAttribute('aria-expanded','true')">More</button>
+      <div id="d"></div>
+      <button onclick="fetch('https://api.target.com/v1/items', {method: 'POST', body: '{}'}).catch(() => {})">
+        Refresh</button>
+      <button onclick="history.pushState({}, '', '/app/panel')">Panel</button>
+      <button onclick="fetch('https://api.target.com/v1/danger', {method: 'DELETE'})">Delete everything</button>
+      <form action="/app/save" method="post"><button>Go</button><button type="button">Inner</button></form>
+      <button type="submit">Send it</button>
+    </body></html>""",
+    "/hidden": "<html><body>hidden page</body></html>",
+    "/app/panel": "<html><body>panel</body></html>",
+}
+
+
+def test_real_chromium_safe_clicks(tmp_path):
+    """v1.2 --click-buttons against real Chromium: tabs / toggles / plain buttons are clicked,
+    revealed links and API calls are captured, mutations are blocked, forms and denylisted
+    or submit controls are never clicked, and no button text reaches the plan."""
+    pytest.importorskip("playwright.sync_api")
+    from trafficdiff.capture.explorer import ClickSettings, Limits, discover
+    from trafficdiff.capture.guard import NetworkGuard
+    from trafficdiff.capture.harwriter import HarWriter
+    from trafficdiff.capture.plan import build_plan, plan_json
+    from trafficdiff.capture.pw_driver import PlaywrightBrowser
+
+    served: list[str] = []
+
+    class Req:
+        def __init__(self, url, method="GET"):
+            self.url = url
+            self.method = method
+
+    def fetcher(route, timeout_ms, url=None, method=None, post_data=None):
+        req = Req(url, method or "GET") if url else route.request
+        served.append(f"{req.method} {req.url}")
+        path = urlsplit(req.url).path
+        if path.startswith("/v1/"):
+            return FakeResponse(200, [("content-type", "application/json")], b'{"ok": true}')
+        if path in CLICK_PAGES:
+            return FakeResponse(200, [("content-type", "text/html")], CLICK_PAGES[path].encode())
+        return FakeResponse(404, [("content-type", "text/html")], b"nope")
+
+    r = rules(strict_assets=True)
+    w = HarWriter(tmp_path / "clicks.har")
+    g = NetworkGuard(r, w, fetcher=fetcher)
+    g.start_exploring()
+    with PlaywrightBrowser(g, headless=True, settle_ms=500,
+                           executable_path=os.environ.get("TRAFFICDIFF_BROWSER_EXECUTABLE") or None) as b:
+        res = discover(b, ORIGIN + "/app", r, Limits(max_pages=10), g, Clock(), None,
+                       clicks=ClickSettings(True, 10))
+    w.close()
+    assert res.clicks == 4, res.click_actions
+    assert "GET /v1/tabs/billing" in res.api_from_clicks
+    assert {"/hidden", "/app/panel"} <= res.routes_from_clicks
+    assert "/hidden" in res.ok_routes
+    assert not any(s.startswith(("POST", "DELETE")) for s in served)
+    acts = {rsn for (k, _w, rsn, _f) in res.blocked_actions if k == "click"}
+    assert {"inside_form", "type_submit", "denylist:delete", "guard_blocked_request"} <= acts
+    plan = plan_json(build_plan(res, project="p", role="A", origin=ORIGIN, login_route=None, limits={}))
+    assert "ZqSmokeButtonPII" not in plan and "jane.roe" not in plan and "Billing" not in plan

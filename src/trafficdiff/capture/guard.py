@@ -26,12 +26,14 @@ import html
 import logging
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from trafficdiff.capture.harwriter import HarWriter, build_entry
 from trafficdiff.capture.policy import (
     ASSET_TYPES,
+    MUTATING_METHODS,
     Decision,
     Phase,
     ScopeRules,
@@ -133,6 +135,10 @@ class NetworkGuard:
         self.assets_not_recorded = 0
         self.fetch_failures = 0
         self.blocked: Counter[tuple[str, str, str]] = Counter()  # (reason, resource type, where)
+        # v1.2: value-free log of recorded requests ("METHOD /normalized/route") so a click can tell
+        # which API calls it caused, and a click window in which mutations are always blocked
+        self.recorded_log: list[str] = []
+        self.clicking = False
         self._hops: dict[str, int] = {}
         self._nav_redirects: dict[str, str] = {}
 
@@ -191,6 +197,11 @@ class NetworkGuard:
         body = _post_data(req)
         hops = self._hops.pop(url, 0)
         d = decide(self.rules, self.phase, method, url, rtype, nav, body)
+        if d.allowed and self.clicking and method in MUTATING_METHODS and self.rules.allow_mutations:
+            # --allow-mutations never extends to clicks: only GraphQL queries (when opted in) pass
+            g = decide(replace(self.rules, allow_mutations=False), self.phase, method, url, rtype, nav, body)
+            if not g.allowed:
+                d = Decision(False, "mutation_during_click")
         if not d.allowed:
             self._block(d.reason, rtype, url)
             route.abort("blockedbyclient")
@@ -270,6 +281,8 @@ class NetworkGuard:
         status_text = getattr(resp, "status_text", "") or ""
         self.recorder.add(build_entry(method, url, req_headers, body, status, str(status_text), headers, payload))
         self.recorded += 1
+        if len(self.recorded_log) < 100_000:
+            self.recorded_log.append(f"{method} {normalize_route(url) or '?'}")
 
     def handle_websocket(self, ws: Any) -> None:
         raw = str(ws.url)

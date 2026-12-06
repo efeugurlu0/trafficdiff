@@ -87,6 +87,10 @@ capture:
   allow_paths: []           # navigation path prefixes, e.g. ["/app"]; empty = whole start origin
   deny_paths: []            # never navigated, e.g. ["/admin/danger"]
   login_hosts: []           # extra hosts during manual login only, e.g. ["login.idp.example"]
+  # v1.2 opt-in safe button clicking (also --click-buttons). Never submit buttons, forms or
+  # denylisted controls; mutations / out-of-scope calls a click causes are still blocked by the guard.
+  click_buttons: false
+  max_clicks_per_page: 10   # hard cap 25
 
 passive:
   # v1.2 passive signal engine: SSRF / open redirect, reflection + CSP, CORS / cookies / JWT,

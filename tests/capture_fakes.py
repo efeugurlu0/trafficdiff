@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
 
 from trafficdiff.capture.denylist import Denylist
-from trafficdiff.capture.explorer import Button, Form, Link, PageSnapshot
+from trafficdiff.capture.explorer import Button, Clickable, ClickResult, Form, Link, PageSnapshot
 from trafficdiff.capture.guard import NetworkGuard
 from trafficdiff.capture.policy import ScopeRules
 from trafficdiff.capture.routes import origin_of
@@ -110,6 +110,16 @@ class Page:
     forms: list = field(default_factory=list)
     buttons: list = field(default_factory=list)
     body: dict | None = None
+    clickables: list = field(default_factory=list)       # Clickable objects (v1.2)
+    click_effects: dict = field(default_factory=dict)    # selector -> ClickEffect
+
+
+@dataclass
+class ClickEffect:
+    subrequests: list = field(default_factory=list)  # (method, url, resource_type, body)
+    links: list = field(default_factory=list)        # hrefs revealed by the click
+    navigate: str | None = None                      # the click moves the page here
+    unsafe_now: bool = False                         # the DOM changed: the page-side re-check refuses
 
 
 class FakeSite:
@@ -188,7 +198,33 @@ class FakeBrowser:
         links = tuple(lk if isinstance(lk, Link) else Link(href=urljoin(current, lk)) for lk in page.links)
         links = tuple(Link(urljoin(current, lk.href), lk.text, lk.aria, lk.title, lk.download) for lk in links)
         return PageSnapshot(final_url=current, status=status, links=links,
-                            forms=tuple(page.forms), buttons=tuple(page.buttons))
+                            forms=tuple(page.forms), buttons=tuple(page.buttons), clickables=tuple(page.clickables))
+
+    def click(self, page_url: str, target: Clickable) -> ClickResult:
+        """Same contract as the real driver: subrequests go through the guard in a click window."""
+        self.clicks = getattr(self, "clicks", [])
+        self.clicks.append(target.selector)
+        page = self.site.pages.get(self.site.key(page_url))
+        effect = page.click_effects.get(target.selector) if page else None
+        if effect is None:
+            return ClickResult("ok")
+        if effect.unsafe_now:
+            return ClickResult("unsafe")
+        rec, blk = len(self.guard.recorded_log), sum(self.guard.blocked.values())
+        self.guard.clicking = True
+        try:
+            for method, sub, rtype, body in effect.subrequests:
+                self.guard.handle_route(FakeRoute(FakeRequest(method, urljoin(page_url, sub), rtype, post_data=body),
+                                                  self.site.server))
+        finally:
+            self.guard.clicking = False
+        calls = tuple(dict.fromkeys(self.guard.recorded_log[rec:]))
+        blocked = sum(self.guard.blocked.values()) - blk
+        links = tuple(Link(href=urljoin(page_url, h)) for h in effect.links)
+        if effect.navigate:
+            return ClickResult("navigated", final_url=urljoin(page_url, effect.navigate), api_calls=calls,
+                               blocked_requests=blocked)
+        return ClickResult("ok", links=links, api_calls=calls, blocked_requests=blocked)
 
 
 class Clock:

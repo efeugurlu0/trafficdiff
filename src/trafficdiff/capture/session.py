@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from trafficdiff.capture.coverage import build_report
-from trafficdiff.capture.explorer import Limits, PageSnapshot, discover, replay_plan
+from trafficdiff.capture.explorer import ClickSettings, Limits, PageSnapshot, discover, replay_plan
 from trafficdiff.capture.guard import NetworkGuard
 from trafficdiff.capture.harwriter import HarWriter
 from trafficdiff.capture.plan import DiscoveryPlan, build_plan, plan_json, write_json
@@ -60,6 +60,7 @@ class CaptureRequest:
     login_url: str | None = None
     manual_login: bool = True
     plan: DiscoveryPlan | None = None
+    clicks: ClickSettings = field(default_factory=ClickSettings)
 
 
 @dataclass
@@ -84,9 +85,13 @@ def output_dir(root: Path, project: str, role: str) -> Path:
     return root / "capture" / safe_name(project) / safe_name(role)
 
 
-def limits_dict(limits: Limits) -> dict[str, float]:
-    return {"max_pages": limits.max_pages, "max_depth": limits.max_depth, "max_requests": limits.max_requests,
-            "max_duration": limits.max_duration, "samples_per_route": limits.samples_per_route}
+def limits_dict(limits: Limits, clicks: ClickSettings | None = None) -> dict[str, float]:
+    out: dict[str, float] = {
+        "max_pages": limits.max_pages, "max_depth": limits.max_depth, "max_requests": limits.max_requests,
+        "max_duration": limits.max_duration, "samples_per_route": limits.samples_per_route}
+    if clicks is not None and clicks.enabled:
+        out["max_clicks_per_page"] = clicks.max_per_page
+    return out
 
 
 def run_capture(
@@ -95,7 +100,7 @@ def run_capture(
 ) -> CaptureOutcome:
     login_route = normalize_route(req.login_url) if req.login_url else (req.plan.login_route if req.plan else None)
     mode = "plan_replay" if req.plan is not None else "discovery"
-    limits = limits_dict(req.limits)
+    limits = limits_dict(req.limits, req.clicks)
     ensure_gitignored(workspace.root)
     tmp = workspace.create()
     writer: HarWriter | None = None
@@ -109,10 +114,12 @@ def run_capture(
                 browser.login(req.login_url or req.start_url, wait_for_login)
             guard.start_exploring()
             if req.plan is None:
-                result = discover(browser, req.start_url, req.rules, req.limits, guard, clock, login_route)
+                result = discover(browser, req.start_url, req.rules, req.limits, guard, clock, login_route,
+                                  clicks=req.clicks)
             else:
                 result = replay_plan(browser, req.start_url, req.plan.target_routes, req.rules, req.limits,
-                                     guard, clock, login_route)
+                                     guard, clock, login_route, clicks=req.clicks,
+                                     plan_clicks=req.plan.clicks_by_route)
         writer.close()
         report = build_report(project=req.project, role=req.role, mode=mode, result=result, guard=guard,
                               limits=limits, plan=req.plan)
