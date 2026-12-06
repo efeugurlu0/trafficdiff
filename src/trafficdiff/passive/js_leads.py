@@ -20,7 +20,7 @@ from typing import Any
 from trafficdiff.capture.routes import template
 from trafficdiff.inventory import endpoint_key
 from trafficdiff.passive import rules as R
-from trafficdiff.passive.js_miner import SECRET_CONFIDENCE, ignored
+from trafficdiff.passive.js_miner import SECRET_CONFIDENCE, SECRET_LABELS, ignored
 from trafficdiff.passive.surface import words
 
 HOST_LEVEL = "*"
@@ -61,13 +61,13 @@ def hits(rows: Sequence[Any], scripts: Sequence[Any], s: Any, Hit: Any) -> Itera
                 continue
             host = e.get("host") or sc.host
             conf = "high" if _sensitive(path, R.JS_SENSITIVE_PATH_WORDS) else "medium"
-            detail = f"API path referenced in a same-origin script but never seen in captured traffic"
+            detail = "API path referenced in a same-origin script but never seen in captured traffic"
             yield Hit(R.JS_HIDDEN_ENDPOINT, HOST_LEVEL, f"{host}{path}", path, conf, detail, sc.role_label, None,
                       where)
         for sec in f.get("secrets", []):
             pid = sec["pattern"]
             conf = SECRET_CONFIDENCE.get(pid, "medium")
-            detail = f"script contains a {pid.replace('_', ' ')} pattern (value never stored)"
+            detail = f"script contains a {SECRET_LABELS.get(pid, pid)} pattern (value never stored)"
             yield Hit(R.JS_SECRET, HOST_LEVEL, f"{sc.host}{sc.script_route}", f"secret:{pid}", conf, detail,
                       sc.role_label, None, (*where, ("pattern", pid)))
         for g in f.get("graphql", []):

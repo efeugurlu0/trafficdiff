@@ -884,6 +884,52 @@ def show(
     typer.echo(briefing.render_show_json(data) if as_json else briefing.render_show_text(data), nl=False)
 
 
+@app.command()
+def report(
+    ctx: typer.Context,
+    finding_id: Annotated[str, typer.Argument(
+        help="Finding ID (df_/rp_/ps_ + 16 hex) or a 16-char signature id.")],
+    project: ProjectOpt,
+    out: Annotated[Path | None, typer.Option("--out", "-o", help="Write the report to this file.")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="JSON instead of Markdown.")] = False,
+    include_replay: IncludeReplayOpt = False,
+) -> None:
+    """v1.3: redacted bounty-report DRAFT (Markdown or JSON) for one finding; verify by hand before submitting."""
+    from trafficdiff.report import ReportSafetyError, build_report, check_safe, render_json, render_md
+
+    cfg = _config(ctx)
+    try:
+        (fid,) = findings_mod.parse_refs([finding_id])
+    except findings_mod.SelectionError as exc:
+        _fail(str(exc), EXIT_USAGE)
+    if fid.startswith("rp_") and not include_replay:
+        _fail("replay finding IDs (rp_) need --include-replay", EXIT_USAGE)
+    with _repo(cfg) as repo:
+        pid = repo.require_project(project)
+        found = briefing.find_one(_load_all(cfg, repo, pid, include_replay)[0], fid)
+        if found is None:
+            _fail(f"unknown finding id {finding_id!r} in project {project!r}")
+        c = _context(cfg, repo, pid, project, include_replay)
+        data = build_report(c, found)
+        try:
+            if as_json:
+                check_safe(render_md(data), c)  # same content, prose form
+                text = check_safe(render_json(data), c, data)
+            else:
+                text = check_safe(render_md(data), c)
+        except ReportSafetyError as exc:
+            _fail(str(exc))
+    if out is None:
+        typer.echo(text, nl=False)
+        return
+    try:
+        path = write_report(text, out)
+    except OSError as exc:
+        _fail(f"cannot write {out}: {exc}")
+    typer.echo(f"wrote {path} ({len(text)} chars, draft report for {found.finding_id}; verify by hand before "
+               "submitting)")
+
+
 # --- replay (v0.4) ----------------------------------------------------------------------------
 #
 # Controlled replay lives in `trafficdiff.replay`; this command only wires it. Dry-run is the

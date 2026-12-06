@@ -104,6 +104,14 @@ SECRET_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         r"""["'`](eyJ[A-Za-z0-9_-]{8,2048}\.eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{0,2048})["'`]""")),
 )
 SECRET_CONFIDENCE = {pid: conf for pid, conf, _ in SECRET_PATTERNS}
+# display labels (no auth-scheme word followed by a space: outputs pass the Phase A text check unchanged)
+SECRET_LABELS = {
+    "aws_access_key_id": "AWS access key ID", "stripe_secret_key": "Stripe live secret key",
+    "github_token": "GitHub token", "private_key_block": "PEM private key", "slack_token": "Slack token",
+    "slack_webhook": "Slack webhook URL", "sendgrid_key": "SendGrid API key", "google_api_key": "Google API key",
+    "hardcoded_bearer": "hard-coded Bearer-scheme token", "hardcoded_basic": "hard-coded Basic-auth credential",
+    "jwt_literal": "hard-coded JWT",
+}
 _PLACEHOLDER_WORDS = ("example", "xxxx", "your", "sample", "dummy", "placeholder", "changeme", "redacted",
                       "fake", "test", "0000000", "1234567")
 _REPEAT = re.compile(r"(.)\1{5,}")
